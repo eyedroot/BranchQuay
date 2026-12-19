@@ -1,0 +1,330 @@
+#services-view {
+  padding: 28px;
+  overflow: auto;
+  height: 100%;
+}
+#services-view .services-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 24px;
+}
+#services-view h2,
+.service-dialog h2 {
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.025em;
+}
+#services-view .service-muted,
+.service-dialog .service-muted {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.5;
+  margin-top: 5px;
+}
+#services-view .service-actions,
+.service-dialog .service-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+#services-view .services-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
+  gap: 12px;
+}
+#services-view .service-card {
+  text-align: left;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--line);
+  padding: 16px;
+  border-radius: 10px;
+  min-width: 0;
+}
+#services-view .service-card:hover {
+  background: var(--hover);
+}
+#services-view .service-card-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+#services-view .service-mark,
+.service-dialog .service-mark {
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  border-radius: 9px;
+  background: var(--active);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 700;
+}
+#services-view .service-ident {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+#services-view .service-ident strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#services-view .service-ident small,
+.service-dialog .service-catalog-item small {
+  color: var(--muted);
+  font-size: 11px;
+}
+#services-view .service-status {
+  font-size: 10px;
+  padding: 4px 7px;
+  border-radius: 20px;
+  background: var(--hover);
+  color: var(--muted);
+  white-space: nowrap;
+}
+#services-view .service-status.running {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 12%, transparent);
+}
+#services-view .service-status.error {
+  color: #dd655f;
+}
+#services-view .service-address {
+  margin-top: 15px;
+  font:
+    11px ui-monospace,
+    SFMono-Regular,
+    monospace;
+  color: var(--muted);
+}
+#services-view .service-empty {
+  grid-column: 1/-1;
+  text-align: center;
+  padding: 65px 20px;
+  background: var(--surface);
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+}
+#services-view .service-empty button {
+  margin-top: 15px;
+}
+#services-view .service-warning {
+  padding: 12px;
+  background: color-mix(in srgb, #de9a20 15%, var(--surface));
+  border-radius: 8px;
+  margin-bottom: 15px;
+}
+#services-view .service-error,
+.service-dialog .service-error {
+  color: #d55a52;
+  overflow-wrap: anywhere;
+  margin: 10px 0;
+  font-size: 12px;
+}
+.service-dialog {
+  width: min(480px, calc(100vw - 32px));
+  max-height: min(700px, calc(100dvh - 32px));
+  overflow: auto;
+  padding: 22px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg);
+  color: var(--text);
+  box-shadow: 0 20px 80px #0005;
+}
+.service-dialog::backdrop {
+  background: #0007;
+}
+.service-dialog .service-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 20px;
+}
+.service-dialog .service-close {
+  background: transparent;
+  box-shadow: none;
+  font-size: 22px;
+  color: var(--muted);
+  padding: 0 5px;
+}
+.service-dialog .service-search {
+  width: 100%;
+  margin-bottom: 12px;
+}
+.service-dialog .service-catalog {
+  display: grid;
+  gap: 5px;
+  max-height: 55vh;
+  overflow: auto;
+}
+.service-dialog .service-catalog-item {
+  display: flex;
+  align-items: center;
+  text-align: left;
+  gap: 11px;
+  padding: 9px;
+  background: transparent;
+  box-shadow: none;
+}
+.service-dialog .service-catalog-item:hover {
+  background: var(--hover);
+}
+.service-dialog .service-catalog-item div:nth-child(2) {
+  display: grid;
+  gap: 4px;
+  flex: 1;
+}
+.service-dialog .service-chevron {
+  font-size: 20px;
+  color: var(--muted);
+}
+.service-dialog .service-form {
+  display: grid;
+  gap: 14px;
+}
+.service-dialog .service-form label {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.service-dialog .service-form input,
+.service-dialog .service-form select {
+  width: 100%;
+}
+.service-dialog .service-form .service-actions {
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+.service-dialog .service-detail {
+  margin-bottom: 18px;
+}
+.service-dialog .service-detail-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 15px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+.service-dialog .service-detail-row span {
+  color: var(--muted);
+}
+.service-dialog .service-detail-row strong {
+  font-weight: 500;
+  text-align: right;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.service-dialog .service-link {
+  display: block;
+  margin: 0 0 16px;
+  color: var(--accent);
+}
+.service-dialog .service-credentials {
+  margin: 10px 0;
+}
+.service-dialog .service-secret {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.service-dialog .service-secret .service-detail-row {
+  flex: 1;
+  min-width: 0;
+}
+.service-dialog .service-actions {
+  margin-top: 18px;
+}
+.service-dialog .service-destructive {
+  color: #d55a52;
+}
+@media (max-width: 650px) {
+  #services-view {
+    padding: 18px;
+  }
+  #services-view .services-header {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}
+#services-view .services-archive {
+  margin-top: 32px;
+}
+#services-view .services-archive h3 {
+  font-size: 13px;
+  color: var(--muted);
+  margin-bottom: 12px;
+}
+#services-view .service-archive-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+#services-view .service-archive-row > div:nth-child(2) {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.service-mark[data-service="redis"],
+.service-mark[data-service="rabbitmq"] {
+  background: light-dark(#ffede8, #4b2924) !important;
+  color: light-dark(#c54327, #ff927a) !important;
+}
+.service-mark[data-service="mongo"],
+.service-mark[data-service="valkey"],
+.service-mark[data-service="memcached"] {
+  background: light-dark(#e3f6ed, #193c30) !important;
+  color: light-dark(#168159, #70d6ad) !important;
+}
+.service-mark[data-service="mailpit"],
+.service-mark[data-service="mariadb"] {
+  background: light-dark(#f1ecff, #352e50) !important;
+  color: light-dark(#7657c3, #c7adff) !important;
+}
+.service-mark[data-service="clickhouse"] {
+  background: light-dark(#fff4d1, #483818) !important;
+  color: light-dark(#906b00, #ebbe64) !important;
+}
+.service-mark i {
+  width: 23px;
+  height: 23px;
+}
+.service-dialog .service-catalog-item {
+  padding: 7px 9px;
+}
+.service-dialog .service-catalog {
+  max-height: min(63vh, 570px);
+}
+.service-dialog .service-form input,
+.service-dialog .service-form select {
+  color: var(--text);
+  font-size: 13px;
+}
+#services-view .services-grid + .service-muted {
+  margin-top: 24px;
+}
+#services-view .service-empty {
+  grid-column: 1/-1;
+}
+.service-dialog .service-ident,
+.service-dialog .service-detail-row strong {
+  min-width: 0;
+}
+#services-view .service-ident strong,
+.service-dialog h2 {
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}

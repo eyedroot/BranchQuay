@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <link rel="icon" href="/icon.png" />
+    <title>BranchQuay</title>
+    <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/traffic.css" />
+    <link rel="stylesheet" href="/inspector.css" />
+    <script src="/inspector.js" defer></script>
+    <script src="/traffic.js" defer></script>
+    <link rel="stylesheet" href="/services.css" />
+    <script src="/services.js" defer></script>
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <aside>
+      <div class="brand">
+        <img src="/icon.png" width="38" height="38" alt="" />BranchQuay
+      </div>
+      <nav>
+        <button data-view="projects" aria-current="page">
+          <i data-symbol="grid"></i><span data-i="projects"></span
+          ><small id="total"></small>
+        </button>
+        <button data-view="services">
+          <i data-symbol="database"></i><span data-i="services"></span>
+        </button>
+        <button data-view="activity">
+          <i data-symbol="pulse"></i><span data-i="activity"></span>
+        </button>
+        <button data-view="settings">
+          <i data-symbol="folder"></i><span data-i="settings"></span>
+        </button>
+      </nav>
+      <div id="locations">
+        <h3 data-i="folders"></h3>
+        <div id="shortcuts"></div>
+      </div>
+      <div class="language">
+        <i data-symbol="globe"></i
+        ><select id="language" aria-label="Language">
+          <option value="en">English</option>
+          <option value="ko">한국어</option>
+          <option value="ja">日本語</option>
+        </select>
+      </div>
+    </aside>
+    <main>
+      <header>
+        <button id="sidebar" data-label="sidebar">
+          <i data-symbol="sidebar"></i>
+        </button>
+        <h1 id="heading"></h1>
+        <label id="find"
+          ><i data-symbol="search"></i
+          ><input
+            id="search"
+            type="search"
+            data-placeholder="search"
+            autocomplete="off"
+        /></label>
+        <button id="scan" data-label="scan"><i data-symbol="scan"></i></button>
+        <button id="plus" data-label="add"><i data-symbol="plus"></i></button>
+      </header>
+      <div id="notice" role="status" hidden></div>
+      <section id="projects-view">
+        <div class="list-column">
+          <div class="list-head">
+            <h2 data-i="allProjects"></h2>
+            <select id="filter" aria-label="Status">
+              <option value="all" data-i="all"></option>
+              <option value="running" data-i="runningOption"></option>
+              <option value="stopped" data-i="stopped"></option>
+            </select>
+          </div>
+          <div id="project-list"></div>
+          <footer>
+            <span
+              ><b id="running"></b> <span data-i="runningOption"></span></span
+            ><span><b id="requests"></b> <span data-i="requests"></span></span>
+          </footer>
+        </div>
+        <article id="detail" hidden>
+          <div class="detail-top">
+            <h2 id="detail-name"></h2>
+            <button id="close" data-label="close">
+              <i data-symbol="close"></i>
+            </button>
+          </div>
+          <div id="detail-content"></div>
+        </article>
+      </section>
+      <section id="services-view" hidden></section>
+      <section id="activity-view" hidden>
+        <div id="monitor">
+          <div class="flow-tools">
+            <b id="flow-title"></b>
+            <div class="legend">
+              <span id="live-label"></span><span id="direct-label">TCP</span
+              ><span id="plan-label"></span>
+            </div>
+            <button id="minus">−</button><button id="fit"></button
+            ><button id="zoom">+</button>
+          </div>
+          <div id="scene">
+            <svg id="network" xmlns="http://www.w3.org/2000/svg"></svg>
+            <p id="no-flow"></p>
+          </div>
+          <div
+            id="splitter"
+            role="separator"
+            aria-orientation="horizontal"
+          ></div>
+          <div class="trace-tools">
+            <b id="history"></b><input type="search" id="lookup" /><select
+              id="result"
+            ></select
+            ><button id="capture"></button><button id="clear"></button>
+          </div>
+          <button id="selection" hidden></button>
+          <div id="log-table">
+            <div class="request-line" id="columns"></div>
+            <div id="events"></div>
+          </div>
+          <div class="pagination">
+            <span id="range"></span><button id="prev">‹</button
+            ><button id="next">›</button>
+          </div>
+        </div>
+        <article id="inspector" hidden></article>
+      </section>
+      <section id="settings-view" hidden>
+        <div class="page">
+          <h2 data-i="folders"></h2>
+          <p data-i="folderHint"></p>
+          <form id="add-form" class="group">
+            <label
+              ><span data-i="path"></span
+              ><input
+                name="path"
+                required
+                placeholder="~/Projects"
+                autocomplete="off"
+            /></label>
+            <button type="button" id="choose" data-i="choose"></button>
+            <label
+              ><span data-i="depth"></span
+              ><input
+                name="depth"
+                type="number"
+                value="2"
+                min="0"
+                max="8"
+                required
+            /></label>
+            <button class="primary" data-i="add"></button>
+          </form>
+          <div class="group" id="roots"></div>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,8 @@
+/target/
+/desktop/target/
+.DS_Store
+.env*
+*.pem
+*.key
+branchquay.local.toml
+__pycache__/

@@ -1,0 +1,140 @@
+#inspector {
+  width: clamp(320px, 34vw, 440px);
+  flex: none;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  border-left: 1px solid var(--line);
+  user-select: text;
+  -webkit-user-select: text;
+}
+#inspector .inspector-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 18px 18px 13px;
+  flex: none;
+}
+#inspector .inspector-heading {
+  min-width: 0;
+  flex: 1;
+}
+#inspector h2 {
+  font-size: 15px;
+  font-weight: 650;
+}
+#inspector .inspector-subtitle {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#inspector .inspector-close {
+  font-size: 20px;
+  line-height: 1;
+  background: transparent;
+  box-shadow: none;
+  color: var(--muted);
+  padding: 0 4px;
+}
+#inspector .inspector-tabs {
+  display: flex;
+  gap: 3px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  flex: none;
+}
+#inspector .inspector-tab {
+  font-size: 11px;
+  white-space: nowrap;
+  padding: 8px 6px;
+  background: transparent;
+  box-shadow: none;
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+}
+#inspector .inspector-tab[aria-selected="true"] {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+}
+#inspector .inspector-content {
+  padding: 2px 18px 24px;
+  overflow: auto;
+  min-height: 0;
+  flex: 1;
+}
+#inspector .inspector-section {
+  padding: 16px 0;
+  border-bottom: 1px solid var(--line);
+}
+#inspector .inspector-section h3 {
+  font-size: 12px;
+  font-weight: 650;
+  margin: 0 0 10px;
+}
+#inspector .inspector-table {
+  display: grid;
+  grid-template-columns: minmax(80px, 35%) minmax(0, 1fr);
+  gap: 8px 12px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+}
+#inspector .inspector-table dt {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+#inspector .inspector-table dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+#inspector .inspector-empty,
+#inspector .inspector-note {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 12px 0;
+}
+#inspector .inspector-error {
+  color: #d64444;
+  overflow-wrap: anywhere;
+  padding: 12px 0;
+}
+#inspector .inspector-copy {
+  margin-top: 16px;
+  color: var(--accent);
+}
+#inspector .inspector-body {
+  background: var(--surface);
+  padding: 12px;
+  border-radius: 8px;
+  font:
+    11px/1.55 ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+}
+@media (max-width: 850px) {
+  #inspector {
+    position: absolute;
+    z-index: 20;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    height: 100%;
+    width: min(440px, 100%);
+    box-shadow: -8px 0 28px #0002;
+  }
+}

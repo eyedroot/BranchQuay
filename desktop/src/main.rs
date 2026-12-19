@@ -1,0 +1,688 @@
+#![forbid(unsafe_code)]
+
+mod bridge;
+mod design;
+mod environment;
+mod installation;
+mod jump;
+mod language;
+mod layout;
+mod placement;
+mod projects;
+#[cfg(any(feature = "preview", test))]
+mod scenes;
+mod services;
+mod settings;
+mod shortcuts;
+mod technology;
+mod traffic;
+mod usage;
+mod workspace;
+
+use bridge::{Client, Interest, Session};
+use design::*;
+use language::Language;
+use rune::{App, AppSpec, Cx, El, FileDialogOptions, Key, KeyEvent, Tx};
+use serde_json::{Value, json};
+use std::time::Duration;
+use url::Url;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Page {
+    #[default]
+    Traffic,
+    Services,
+    Settings,
+    Jump,
+    Logs,
+    Trust,
+    Usage,
+    Environment,
+}
+
+#[derive(Default)]
+struct State {
+    client: Option<Client>,
+    session: Option<Session>,
+    snapshot: Value,
+    projects: projects::Projects,
+    services: services::Services,
+    traffic: traffic::Traffic,
+    page: Page,
+    lang: Language,
+    busy: bool,
+    blurred: bool,
+    hidden: bool,
+    layout: layout::Layout,
+    usage: usage::Usage,
+    settings: settings::Tab,
+    tools: Vec<(&'static str, bool)>,
+    rebinding: Option<usize>,
+    jump: jump::Jump,
+    env: environment::Environment,
+    review: Option<String>,
+    settings_offset: [f32; 2],
+    next_focus: Option<&'static str>,
+    reveal_row: Option<(String, f32)>,
+    warning: Option<String>,
+    pick: bool,
+    quit_confirmed: bool,
+    clipboard: Option<String>,
+    copied_until: Option<std::time::Instant>,
+}
+
+impl State {
+    fn tr(&self, en: &'static str, ko: &'static str, ja: &'static str) -> &'static str {
+        self.lang.translate(en, ko, ja)
+    }
+    fn set_language(&mut self, lang: Language) {
+        self.lang = lang;
+        if self.client.is_some()
+            && let Err(err) = lang.save()
+        {
+            self.error(err);
+        }
+    }
+    fn active(&self) -> bool {
+        !self.blurred && !self.hidden
+    }
+    fn traffic_visible(&self) -> bool {
+        !self.hidden && self.page == Page::Traffic
+    }
+    fn interest(&self) -> Interest {
+        if self.traffic_visible() && self.blurred {
+            return Interest::VisibleTraffic(self.traffic.requested());
+        }
+        if !self.active() {
+            return Interest::Paused;
+        }
+        match self.page {
+            Page::Traffic => Interest::Traffic(self.traffic.requested()),
+            Page::Services => Interest::Services(self.services.starting()),
+            Page::Logs => self
+                .projects
+                .log_id()
+                .map(|id| Interest::Logs(id.to_owned()))
+                .unwrap_or(Interest::Paused),
+            Page::Settings => Interest::Settings,
+            Page::Usage => Interest::Usage,
+            Page::Environment | Page::Jump | Page::Trust => Interest::Paused,
+        }
+    }
+    fn sync_interest(&self) {
+        if let Some(c) = &self.client {
+            c.watch(self.interest());
+        }
+    }
+    fn activity(&mut self) {
+        if !self.active() {
+            self.services.conceal();
+            self.env.conceal();
+        }
+        if !self.traffic_visible() {
+            self.traffic.pause();
+        }
+        self.sync_interest();
+    }
+    fn navigate(&mut self, page: Page) {
+        if page == self.page {
+            return;
+        }
+        if self.page == Page::Services {
+            self.services.leave();
+        }
+        if self.page == Page::Environment {
+            self.env = Default::default();
+        }
+        if self.page == Page::Logs {
+            self.projects.end_log();
+        }
+        if self.page == Page::Trust {
+            self.review = None;
+        }
+        self.rebinding = None;
+        self.projects.dismiss();
+        self.traffic.pause();
+        self.page = page;
+        self.warning = None;
+        self.next_focus = None;
+        if page == Page::Jump {
+            self.jump = Default::default();
+            self.next_focus = Some("palette-input");
+        }
+        if page == Page::Settings && self.snapshot["roots"].as_array().is_none_or(Vec::is_empty) {
+            self.settings = settings::Tab::Folders;
+        }
+        self.sync_interest();
+    }
+    fn toggle(&mut self, page: Page) {
+        self.navigate(if page == self.page {
+            Page::Traffic
+        } else {
+            page
+        });
+    }
+    fn toggle_sidebar(&mut self) {
+        self.layout.collapsed = !self.layout.collapsed;
+        self.save_layout();
+    }
+    fn reset_panels(&mut self) {
+        let default = layout::Layout::default();
+        self.layout.collapsed = false;
+        self.layout.sidebar_width = default.sidebar_width;
+        self.layout.detail_width = default.detail_width;
+        self.layout.requests_height = 0.;
+        self.traffic.reset_view();
+        self.layout.settings_size = default.settings_size;
+        self.settings_offset = [0., 0.];
+        self.save_layout();
+    }
+    fn save_layout(&mut self) {
+        if self.client.is_some() {
+            let result = branchquay::home()
+                .map_err(|e| e.to_string())
+                .and_then(|dir| self.layout.save(&dir));
+            if let Err(e) = result {
+                self.error(e);
+            }
+        }
+    }
+    fn select_node(&mut self, id: &str) {
+        let clear = self.traffic.node() == Some(id) && !self.traffic.has_request();
+        self.traffic.set_node(if clear { None } else { Some(id) });
+        self.projects.dismiss();
+        self.warning = None;
+        self.sync_interest();
+    }
+    fn select_edge(&mut self, from: &str, to: &str) {
+        self.projects.dismiss();
+        self.traffic.set_edge(from, to);
+        self.sync_interest();
+    }
+    fn reveal(&mut self, id: &str) {
+        self.navigate(Page::Traffic);
+        self.traffic.set_node(Some(id));
+        self.projects.reset_search();
+        self.layout.collapsed = false;
+        self.reveal_row = Some((id.into(), projects::row_offset(self, id)));
+        self.sync_interest();
+    }
+    fn node_panel(&self, p: Palette, width: f32) -> El {
+        projects::inspector(self, p, width)
+    }
+    fn open_logs(&mut self, id: &str, title: &str) {
+        self.projects.begin_log(id, title);
+        self.navigate(Page::Logs);
+    }
+    fn update_snapshot(&mut self, mut value: Value) {
+        if value.get("events").is_none() {
+            for key in ["events", "capture", "containers", "tracking"] {
+                if let Some(v) = self.snapshot.get_mut(key) {
+                    value[key] = v.take();
+                }
+            }
+        }
+        if self.page == Page::Traffic {
+            self.traffic.reconcile(&value);
+        }
+        if let Some(id) = self.traffic.node()
+            && self.snapshot["projects"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|p| p["id"] == id))
+            && !value["projects"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|p| p["id"] == id))
+        {
+            self.traffic.set_node(None);
+        }
+        self.projects.reconcile_roots(&value["roots"]);
+        self.snapshot = value;
+    }
+    fn error(&mut self, message: String) {
+        self.warning = Some(message);
+    }
+    fn request(&mut self, op: &'static str, input: Value) {
+        if self.busy {
+            return;
+        }
+        self.warning = None;
+        if let Some(c) = &self.client {
+            if c.send(op, input) {
+                self.busy = true;
+            } else {
+                self.error(
+                    self.tr(
+                        "The local engine is busy.",
+                        "로컬 엔진이 작업 중입니다.",
+                        "ローカルエンジンが処理中です。",
+                    )
+                    .into(),
+                );
+            }
+        }
+    }
+    fn completed(&mut self, op: &'static str, result: Result<Value, String>) {
+        self.busy = false;
+        match result {
+            Ok(value) if op.starts_with("services/") => {
+                if self.page == Page::Services {
+                    self.services.receive(op, value);
+                }
+                if !self.active() {
+                    self.services.conceal();
+                }
+            }
+            Ok(value) if op.starts_with("env/") => {
+                if self.page == Page::Environment {
+                    self.env.receive(op, value);
+                    if !self.active() {
+                        self.env.conceal();
+                    }
+                }
+            }
+            Ok(_) if matches!(op, "trust" | "trust-only") => {
+                if self.page == Page::Trust {
+                    self.navigate(Page::Traffic);
+                }
+            }
+            Ok(_) if op == "add" => {
+                self.projects.picked(String::new());
+                self.navigate(Page::Traffic);
+            }
+            Ok(_) if op == "clear" => self.traffic.close(),
+            Ok(_) => {}
+            Err(e) => {
+                if op.starts_with("services/") {
+                    self.services.conceal();
+                }
+                self.error(e);
+            }
+        }
+    }
+    fn refresh(&mut self) {
+        self.warning = None;
+        if matches!(self.page, Page::Logs | Page::Services) {
+            if let Some(c) = &self.client {
+                c.refresh()
+            }
+        } else if self.page == Page::Traffic || self.page == Page::Settings {
+            self.request("scan", json!({}));
+        }
+    }
+    fn pick_folder(&mut self) {
+        self.pick = true;
+    }
+    fn copy(&mut self, value: &str) {
+        self.clipboard = Some(value.to_owned());
+    }
+    fn finish_action(&mut self, tx: &mut Tx) {
+        tx.instant();
+        if std::mem::take(&mut self.quit_confirmed) {
+            tx.quit();
+            return;
+        }
+        if let Some(key) = self.next_focus.take() {
+            tx.focus(key, false);
+        }
+        if let Some((id, y)) = self.reveal_row.take() {
+            tx.scroll_to("project-list", 0., y);
+            tx.scroll_into_view(format!("project-{id}"));
+        }
+        if let Some(value) = self.clipboard.take() {
+            tx.copy(value);
+            self.copied_until = Some(std::time::Instant::now() + Duration::from_millis(1400));
+            tx.wake_after(Duration::from_millis(1400));
+        }
+        if std::mem::take(&mut self.pick) {
+            tx.open_folder(
+                FileDialogOptions {
+                    title: self
+                        .tr(
+                            "Choose a project folder",
+                            "프로젝트 폴더 선택",
+                            "プロジェクトフォルダを選択",
+                        )
+                        .into(),
+                    ..Default::default()
+                },
+                |s: &mut State, result, _| match result {
+                    Ok(Some(path)) => s.projects.picked(path.to_string_lossy().into_owned()),
+                    Ok(None) => {}
+                    Err(e) => s.error(e.to_string()),
+                },
+            );
+        }
+        self.sync_interest();
+    }
+    fn open_url(&mut self, address: &str) {
+        if !allowed(address) {
+            self.error(
+                self.tr(
+                    "Unsupported address",
+                    "지원하지 않는 주소입니다.",
+                    "未対応のアドレス",
+                )
+                .into(),
+            );
+            return;
+        }
+        if self.client.is_some() {
+            match std::process::Command::new("/usr/bin/open")
+                .arg(address)
+                .status()
+            {
+                Ok(status) if status.success() => {}
+                _ => self.error(
+                    self.tr(
+                        "Could not open link",
+                        "링크를 열 수 없습니다.",
+                        "リンクを開けませんでした",
+                    )
+                    .into(),
+                ),
+            }
+        }
+    }
+}
+
+fn allowed(address: &str) -> bool {
+    let Ok(url) = Url::parse(address) else {
+        return false;
+    };
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    match (url.scheme(), url.host_str(), url.port()) {
+        ("https", Some("supabase.com"), None) => url
+            .path()
+            .strip_prefix("/dashboard/project/")
+            .is_some_and(|id| {
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }),
+        ("https", Some(host), Some(port)) => {
+            host.ends_with(".localhost")
+                && Some(port) == bridge::port().checked_add(1)
+                && url.path() == "/"
+        }
+        ("http", Some("127.0.0.1"), Some(1..)) => url.path() == "/",
+        _ => false,
+    }
+}
+
+fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.page == Page::Environment {
+        if environment::on_key(s, ev, tx) {
+            return true;
+        }
+        if s.env.dirty() || s.busy {
+            return false;
+        }
+    }
+    if s.page == Page::Jump && jump::on_key(s, ev, tx) {
+        return true;
+    }
+    if s.page == Page::Traffic && traffic::on_key(s, ev, tx) {
+        return true;
+    }
+    if shortcuts::handle(s, ev) {
+        s.finish_action(tx);
+        return true;
+    }
+    match ev.key {
+        Key::Command('1') => {
+            s.navigate(Page::Traffic);
+            s.layout.collapsed = false;
+            s.next_focus = Some("project-search");
+        }
+        Key::Command('2') => s.toggle(Page::Services),
+        Key::Command('3') => s.navigate(Page::Traffic),
+        Key::Command('r') => s.refresh(),
+        Key::Command('o') => {
+            s.navigate(Page::Settings);
+            s.settings = settings::Tab::Folders;
+            s.pick_folder();
+        }
+        Key::Command('+' | '=' | '-' | '0') => {
+            s.layout.font_size = match ev.key {
+                Key::Command('-') => s.layout.font_size.saturating_sub(1).max(10),
+                Key::Command('0') => 13,
+                _ => (s.layout.font_size + 1).min(20),
+            };
+            s.save_layout();
+        }
+        Key::Command('w') if s.page != Page::Traffic => s.navigate(Page::Traffic),
+        Key::Command('w') => tx.close_window(),
+        Key::Command('q') => tx.quit(),
+        Key::Escape => {
+            if s.warning.take().is_none() {
+                if s.page == Page::Traffic {
+                    if !s.projects.escape() && !s.traffic.escape() {
+                        return false;
+                    }
+                } else if !(s.page == Page::Services && s.services.escape()) {
+                    s.navigate(Page::Traffic);
+                }
+            }
+        }
+        _ => return false,
+    }
+    s.finish_action(tx);
+    true
+}
+
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    set_typography(&s.layout);
+    let p = s.layout.colors(cx.system_dark());
+    let (w, h) = cx.window_size();
+    workspace::view(s, p, w, h)
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("BranchQuay could not start: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn ensure_tool_paths() -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths: Vec<_> = std::env::split_paths(&old_path).collect();
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        for relative in [
+            ".cargo/bin",
+            ".local/bin",
+            ".local/share/mise/shims",
+            ".docker/bin",
+        ] {
+            let path = home.join(relative);
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    for path in [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/Applications/Docker.app/Contents/Resources/bin",
+    ] {
+        let path = std::path::PathBuf::from(path);
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    let path = std::env::join_paths(paths).map_err(|e| e.to_string())?;
+    // Finder does not inherit the shell's tool paths. Re-exec before creating any workers.
+    if old_path != path {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        return Err(std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .env("PATH", path)
+            .exec()
+            .to_string());
+    }
+    Ok(())
+}
+
+fn run() -> Result<(), String> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("mcp")) {
+        let args: Vec<_> = std::env::args_os().skip(2).collect();
+        let port = match args.as_slice() {
+            [] => bridge::port(),
+            [flag, value] if flag == "--port" => value
+                .to_str()
+                .and_then(|v| v.parse::<u16>().ok())
+                .unwrap_or(0),
+            _ => return Err("Expected mcp [--port NUMBER]".into()),
+        };
+        if !(1..u16::MAX).contains(&port) {
+            return Err("Port must be between 1 and 65534".into());
+        }
+        return branchquay::client::mcp(port).map_err(|e| e.to_string());
+    }
+    ensure_tool_paths()?;
+    rune::set_app_id("io.github.eyedroot.branchquay");
+    let app = App::new(AppSpec::<State> {
+        min_size: Some((820., 590.)),
+        on_key: Some(on_key),
+        poll: Some(|s, _, tx| {
+            if let Some(deadline) = s.copied_until {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    s.copied_until = None;
+                    return true;
+                }
+                tx.wake_after(left);
+            }
+            false
+        }),
+        #[cfg(feature = "preview")]
+        scenes: scenes::SCENES,
+        ..AppSpec::new("BranchQuay", (1280., 820.), State::default, view)
+    })
+    .on_placement(|s, window, _| {
+        if let Some(frame) = placement::Frame::capture(window) {
+            s.layout.window = Some(frame);
+        }
+        false
+    })
+    .on_focus(|s, focused, tx| {
+        tx.instant();
+        s.blurred = !focused;
+        s.activity();
+    })
+    .on_visibility(|s, visible, tx| {
+        tx.instant();
+        s.hidden = !visible;
+        s.activity();
+    })
+    .on_close_request(|s, tx| {
+        if s.page == Page::Environment && s.env.defer_exit() {
+            tx.instant();
+            rune::CloseResponse::Defer
+        } else {
+            rune::CloseResponse::Close
+        }
+    })
+    .on_quit_request_with_reason(|s, reason, tx| {
+        if reason != rune::QuitReason::SessionEnd
+            && s.page == Page::Environment
+            && s.env.defer_exit()
+        {
+            tx.instant();
+            rune::QuitResponse::Defer
+        } else {
+            rune::QuitResponse::Quit
+        }
+    })
+    .on_quit(|s, _| {
+        if s.layout.window.is_some() {
+            s.save_layout();
+        }
+        s.client = None;
+        // Rune skips the background cleanup hook when macOS ends the login session.
+        if rune::session_ending() {
+            drop(s.session.take());
+        }
+    })
+    .on_quit_cleanup(Duration::from_secs(120), |s, cleanup, _| {
+        if let Some(session) = s.session.take() {
+            std::thread::spawn(move || {
+                drop(session);
+                cleanup.finish();
+            });
+        }
+    })
+    .release_gpu_when_minimized(Duration::from_secs(30));
+
+    let live_preview = cfg!(feature = "preview")
+        && std::env::var_os("BRANCHQUAY_HOME").is_some()
+        && std::env::args_os().any(|v| v == "--realtime");
+    if rune::is_headless() && !live_preview {
+        return app.try_run();
+    }
+    let layout = layout::Layout::load();
+    let (session, client, snapshot) = Session::start(app.handle(), layout.row_count)?;
+    let lang = Language::load();
+    let app = if let Some(window) = layout.window.and_then(placement::Frame::restore) {
+        app.window_placement(window)
+    } else {
+        app
+    };
+    app.init(move || {
+        let s = State {
+            client: Some(client),
+            session: Some(session),
+            snapshot,
+            lang,
+            layout,
+            ..State::default()
+        };
+        s.sync_interest();
+        s
+    })
+    .try_run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn opens_only_dashboard_and_local_routes() {
+        for base in [
+            "http://127.0.0.1:8050",
+            "https://studio.localhost:47832/",
+            "https://supabase.com/dashboard/project/abc-2",
+        ] {
+            assert!(allowed(base), "{base}");
+        }
+        for address in [
+            "file:///tmp/index",
+            "https://studio.localhost.attacker.example:47832/",
+            "https://supabase.com/dashboard/project/abc/billing",
+            "http://foo@127.0.0.1:1234/",
+            "https://foo.localhost:47832/x",
+            "http://localhost:1234/",
+        ] {
+            assert!(!allowed(address), "{address}");
+        }
+    }
+    #[test]
+    fn visible_traffic_remains_live_without_focus_until_occluded() {
+        let mut s = State::default();
+        s.navigate(Page::Traffic);
+        assert_eq!(s.interest(), Interest::Traffic(None));
+        s.blurred = true;
+        assert_eq!(s.interest(), Interest::VisibleTraffic(None));
+        s.hidden = true;
+        assert_eq!(s.interest(), Interest::Paused);
+        s.blurred = false;
+        assert_eq!(s.interest(), Interest::Paused);
+        s.hidden = false;
+        assert_eq!(s.interest(), Interest::Traffic(None));
+    }
+}
