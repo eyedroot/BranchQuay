@@ -24,6 +24,7 @@ pub enum Interest {
     Traffic(Option<u64>),
     VisibleTraffic(Option<u64>),
     Services(bool),
+    DockerSettings,
     Settings,
 }
 impl Interest {
@@ -113,11 +114,11 @@ impl Session {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
         if let Some(server) = self.server.take() {
             return server
@@ -138,7 +139,7 @@ impl Drop for Session {
 
 enum Delivery {
     Result(&'static str, Result<Value, String>),
-    Snapshot(Value),
+    Snapshot(Value, Option<branchquay::DisplayedRequests>),
     Detail(u64, Value),
     Services(Value),
     Logs(String, Value),
@@ -152,11 +153,11 @@ impl Delivery {
             Self::Result(op, result) => s.completed(op, result),
             _ if !(s.active()
                 || (s.traffic_visible()
-                    && matches!(&self, Self::Snapshot(_) | Self::Detail(..)))) =>
+                    && matches!(&self, Self::Snapshot(..) | Self::Detail(..)))) =>
             {
                 return false;
             }
-            Self::Snapshot(snapshot) => {
+            Self::Snapshot(snapshot, displayed) => {
                 if s.page == Page::Services
                     || (s.page == Page::Traffic) != snapshot.get("events").is_some()
                 {
@@ -166,6 +167,11 @@ impl Delivery {
                     return false;
                 }
                 s.update_snapshot(snapshot);
+                if !s.traffic.holding_rows()
+                    && let Some(displayed) = displayed
+                {
+                    s.traffic.displayed = displayed;
+                }
             }
             Self::Detail(id, value) => {
                 if s.page != Page::Traffic || !s.traffic.receive(id, value) {
@@ -213,18 +219,25 @@ fn collect(
         Interest::Paused | Interest::Usage => {}
         Interest::Services(_) => batch.push(Delivery::Services(read("services/list", json!({}))?)),
         Interest::Traffic(selected) | Interest::VisibleTraffic(selected) => {
-            let snapshot = read("state", json!({}))?;
+            let (snapshot, displayed) = engine.snapshot();
             if let Some(id) = selected
                 && let Ok(detail) = read("traffic", json!({"trace_id":id}))
             {
                 batch.push(Delivery::Detail(*id, detail));
             }
-            batch.push(Delivery::Snapshot(snapshot));
+            batch.push(Delivery::Snapshot(snapshot, Some(displayed)));
             if refresh_services && let Ok(data) = read("services/list", json!({})) {
                 batch.push(Delivery::Services(data));
             }
         }
-        Interest::Settings => batch.push(Delivery::Snapshot(engine.overview())),
+        Interest::DockerSettings => {
+            batch.push(Delivery::Snapshot(engine.overview(), None));
+            batch.push(Delivery::Services(read(
+                "services/list",
+                json!({"details":true}),
+            )?));
+        }
+        Interest::Settings => batch.push(Delivery::Snapshot(engine.overview(), None)),
         Interest::Logs(id) => {
             let (op, key) = id
                 .strip_prefix("service:")
@@ -237,6 +250,20 @@ fn collect(
 }
 
 fn operate(engine: &Desktop, op: &'static str, input: Value) -> Delivery {
+    if op == "otlp" {
+        let enabled = input["enabled"] == true;
+        engine.set_otlp(enabled);
+        return Delivery::Result(op, Ok(json!(enabled)));
+    }
+    if op == "export-traffic" {
+        return Delivery::Result(op, crate::traffic::export::write(&input));
+    }
+    if op == "preview-folder" {
+        return Delivery::Result(
+            op,
+            branchquay::import::preview(&input).map_err(|e| format!("{e:#}")),
+        );
+    }
     if op == "rows" {
         engine.set_history_limit(input.as_u64().unwrap_or(80) as usize);
         return Delivery::Result(op, Ok(Value::Null));
@@ -267,6 +294,7 @@ async fn pump(
     let mut interest = Interest::Paused;
     let mut refresh = None;
     let mut due = None;
+    let mut jobs = tokio::task::JoinSet::new();
     let mut next_metrics = Instant::now();
     let mut next_services = Instant::now();
     loop {
@@ -278,14 +306,28 @@ async fn pump(
             .min();
         let mut batch = Vec::new();
         let mut force = false;
+        let mut refresh_engine = false;
         tokio::select! {
             biased;
             _ = &mut stopped => break,
-            command = commands.recv() => {
-                let Some((op,input)) = command else {break};
-                batch.push(operate(&engine,op,input));
-                if op.starts_with("services/") || op=="scan"{next_services=Instant::now();}
-                force = op != "services/credentials" && !view.has_changed().unwrap_or(true);
+            command = commands.recv(), if jobs.is_empty() => {
+                let Some((op, input)) = command else { break };
+                let client = engine.clone();
+                jobs.spawn_blocking(move || (op, operate(&client, op, input)));
+                continue;
+            }
+            Some(result) = jobs.join_next(), if !jobs.is_empty() => {
+                match result {
+                    Ok((op, delivery)) => {
+                        batch.push(delivery);
+                        if op.starts_with("services/") || op.starts_with("engine/") || op == "scan" {
+                            next_services = Instant::now();
+                        }
+                        refresh_engine = op.starts_with("engine/") && interest == Interest::DockerSettings;
+                        force = !refresh_engine && op != "services/credentials" && !view.has_changed().unwrap_or(true);
+                    }
+                    Err(e) => batch.push(Delivery::Result("operation", Err(e.to_string()))),
+                }
             }
             changed = view.changed() => {
                 if changed.is_err(){break;}
@@ -297,7 +339,8 @@ async fn pump(
             _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {}
             event = changes.changed(), if refresh.is_none() && matches!(interest, Interest::Traffic(_) | Interest::VisibleTraffic(_) | Interest::Settings) => {
                 if event.is_err(){break;}
-                let delay = if matches!(interest, Interest::Settings) { 1000 } else { 32 };
+                // Batch engine changes independently of Rune's display-rate animation clock.
+                let delay = if matches!(interest, Interest::Settings) { 1000 } else { 50 };
                 refresh = Some(Instant::now()+Duration::from_millis(delay));
                 continue;
             }
@@ -331,6 +374,10 @@ async fn pump(
                 due = interest.interval().map(|delay| Instant::now() + delay);
             }
         }
+        if refresh_engine {
+            // Release the command before polling Docker. An engine change can finish long before docker info.
+            refresh = Some(Instant::now());
+        }
         if batch.is_empty() {
             continue;
         }
@@ -359,8 +406,12 @@ mod tests {
     #[test]
     fn unfocused_workspace_receives_events_without_polling_or_replaying_hidden_history() {
         let mut s = State::default();
-        let traffic =
-            |id| Delivery::Snapshot(json!({"events":[{"id":id,"from":"Browser","to":"api"}]}));
+        let traffic = |id| {
+            Delivery::Snapshot(
+                json!({"events":[{"id":id,"from":"Browser","to":"api"}]}),
+                None,
+            )
+        };
         assert!(traffic(1).apply(&mut s));
         s.blurred = true;
         s.activity();

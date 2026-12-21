@@ -114,6 +114,7 @@ def exercise(app, home, folder):
     app.expect("requests")
     app.tap("nav-settings")
     app.tap("settings-folders")
+    app.tap("manual-folder")
     app.tap("root-path")
     app.call("input", event={"type": "type", "text": str(folder)})
     app.tap("depth-0")

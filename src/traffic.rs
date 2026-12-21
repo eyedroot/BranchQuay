@@ -38,6 +38,20 @@ enum Entry {
 }
 #[derive(Clone)]
 pub struct Traffic(Arc<Mutex<Store>>, tokio::sync::watch::Sender<u64>);
+/// Holds the HTTP rows of one desktop view, even after they leave the live history.
+/// Replace these references with the displayed list and discard them when history is cleared.
+#[derive(Default)]
+pub struct DisplayedRequests(Vec<(u64, Arc<Mutex<Row>>)>);
+
+impl DisplayedRequests {
+    pub fn detail(&self, id: u64) -> Option<Value> {
+        self.0
+            .iter()
+            .find(|(row_id, _)| *row_id == id)
+            .map(|(_, row)| row.lock().unwrap().detail())
+    }
+}
+
 struct Payload {
     bytes: u64,
     content_type: String,
@@ -333,14 +347,30 @@ impl Traffic {
         self.1.send_modify(|n| *n = n.wrapping_add(1));
     }
     pub fn events(&self) -> Value {
+        self.summaries(None)
+    }
+    pub fn displayed(&self) -> (Value, DisplayedRequests) {
+        let mut displayed = DisplayedRequests::default();
+        let events = self.summaries(Some(&mut displayed));
+        (events, displayed)
+    }
+    fn summaries(&self, mut displayed: Option<&mut DisplayedRequests>) -> Value {
+        let store = self.0.lock().unwrap();
+        if let Some(displayed) = displayed.as_deref_mut() {
+            displayed.0.reserve(store.rows.len());
+        }
         Value::Array(
-            self.0
-                .lock()
-                .unwrap()
+            store
                 .rows
                 .iter()
                 .map(|entry| match entry {
-                    Entry::Http(row) => row.lock().unwrap().summary(),
+                    Entry::Http(row) => {
+                        let locked = row.lock().unwrap();
+                        if let Some(displayed) = displayed.as_deref_mut() {
+                            displayed.0.push((locked.id, row.clone()));
+                        }
+                        locked.summary()
+                    }
                     Entry::Tcp(record) => record.clone(),
                 })
                 .collect(),
@@ -393,10 +423,10 @@ impl Trace {
         }
         .boxed_unsync()
     }
-    pub fn response(
-        self,
-        response: Response<Incoming>,
-    ) -> Response<UnsyncBoxBody<Bytes, hyper::Error>> {
+    pub fn response<B>(self, response: Response<B>) -> Response<UnsyncBoxBody<Bytes, hyper::Error>>
+    where
+        B: Body<Data = Bytes, Error = hyper::Error> + Unpin + Send + 'static,
+    {
         let (parts, body) = response.into_parts();
         let ended = body.is_end_stream();
         {
@@ -433,14 +463,17 @@ impl Trace {
         self.1.send_modify(|n| *n = n.wrapping_add(1));
     }
 }
-struct Observed {
-    body: Incoming,
+struct Observed<B: Body> {
+    body: B,
     changes: tokio::sync::watch::Sender<u64>,
     row: Arc<Mutex<Row>>,
     response: bool,
     ended: bool,
 }
-impl Body for Observed {
+impl<B> Body for Observed<B>
+where
+    B: Body<Data = Bytes, Error = hyper::Error> + Unpin,
+{
     type Data = Bytes;
     type Error = hyper::Error;
     fn poll_frame(
@@ -489,7 +522,7 @@ impl Body for Observed {
         self.body.size_hint()
     }
 }
-impl Drop for Observed {
+impl<B: Body> Drop for Observed<B> {
     fn drop(&mut self) {
         if !self.ended {
             let mut row = self.row.lock().unwrap();
@@ -550,7 +583,14 @@ mod tests {
                 store.rows.push_front(entry);
             }
         }
+        let (events, displayed) = traffic.displayed();
+        assert_eq!(events, traffic.events());
+        assert_eq!(displayed.0.len(), 150);
+        assert_eq!(displayed.detail(1).unwrap()["id"], 1);
+        assert!(displayed.detail(2).is_none());
         traffic.set_limit(200);
+        assert!(traffic.detail(1).is_none());
+        assert_eq!(displayed.detail(1).unwrap()["id"], 1);
         assert_eq!(traffic.events().as_array().unwrap().len(), 200);
         assert!(traffic.detail(101).is_some());
         assert!(traffic.detail(100).is_none());

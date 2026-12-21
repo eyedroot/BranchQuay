@@ -1,6 +1,6 @@
 use crate::{Page, State, design::*, environment, settings};
 use rune::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
-use rune::{Color, El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer, text};
+use rune::{Color, El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, spacer, text};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, rc::Rc};
 
@@ -11,10 +11,19 @@ struct Log {
     text: String,
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    #[default]
+    All,
+    Running,
+    Favorites,
+}
+
 pub(crate) struct Projects {
     search: TextEdit,
-    folder: String,
+    filter: Filter,
     path: TextEdit,
+    manual_folder: bool,
     depth: usize,
     removing: Option<String>,
     log: Option<Log>,
@@ -24,8 +33,9 @@ impl Default for Projects {
     fn default() -> Self {
         Self {
             search: TextEdit::default(),
-            folder: String::new(),
+            filter: Filter::All,
             path: TextEdit::default(),
+            manual_folder: false,
             depth: 2,
             removing: None,
             log: None,
@@ -37,21 +47,14 @@ impl Projects {
     pub fn find(&mut self, query: &str) {
         self.search = TextEdit::new(query);
     }
-    pub fn picked(&mut self, path: String) {
-        self.path = TextEdit::new(path);
+    pub fn finish_edit(&mut self) {
+        self.path = TextEdit::default();
+        self.depth = 2;
+        self.manual_folder = false;
     }
     pub fn reset_search(&mut self) {
         self.search = TextEdit::default();
-        self.folder.clear();
-    }
-    pub fn reconcile_roots(&mut self, roots: &Value) {
-        if !self.folder.is_empty()
-            && roots.as_array().is_some_and(|paths| {
-                paths.len() < 2 || !paths.iter().any(|root| root["path"] == self.folder)
-            })
-        {
-            self.folder.clear();
-        }
+        self.filter = Filter::All;
     }
     pub fn begin_log(&mut self, id: &str, title: &str) {
         self.log = Some(Log {
@@ -120,17 +123,6 @@ pub(crate) fn matches_query(p: &Value, query: &str) -> bool {
         .any(|k| string(p, k).to_lowercase().contains(token))
     })
 }
-fn inside(site: &Value, folder: &str) -> bool {
-    let path = string(site, "path");
-    folder.is_empty()
-        || site["linked_roots"]
-            .as_array()
-            .is_some_and(|roots| roots.iter().any(|root| root == folder))
-        || path == folder
-        || path
-            .strip_prefix(folder)
-            .is_some_and(|s| s.starts_with('/'))
-}
 fn joined(v: &Value, key: &str, sep: &str) -> String {
     v[key]
         .as_array()
@@ -155,8 +147,8 @@ pub fn folder(s: &mut State) {
 
 #[derive(Debug)]
 enum Entry {
-    Heading(String, usize),
-    Site(usize),
+    Heading(String, String, usize, bool),
+    Site(usize, bool),
     Service(usize),
 }
 impl Entry {
@@ -165,65 +157,146 @@ impl Entry {
         match self {
             Self::Heading(..) if s.layout.dense => 25. + extra,
             Self::Heading(..) => 31.,
-            _ if s.layout.dense => 45. + extra * 2.5,
-            _ => 57. + extra,
+            _ if s.layout.dense => 34. + extra * 2.,
+            _ => 39. + extra,
         }
     }
     fn key(&self, s: &State) -> String {
         match self {
-            Entry::Heading(title, _) => format!("group-{title}"),
-            Entry::Site(index) => format!("project-{}", string(&sites(s)[*index], "id")),
+            Entry::Heading(key, _, _, _) => format!("group-{key}"),
+            Entry::Site(index, _) => format!("project-{}", string(&sites(s)[*index], "id")),
             Entry::Service(index) => format!("backing-{}", string(&instances(s)[*index], "id")),
         }
     }
 }
 fn entries(s: &State, compact: bool) -> Vec<Entry> {
     let query = s.projects.search.text.to_lowercase();
-    let mut running = vec![];
-    let mut groups: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
+    let show_all_matches = !query.is_empty() || s.projects.filter != Filter::All;
+    let mut checkout_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for site in sites(s) {
+        let checkout = string(site, "checkout_path");
+        if !checkout.is_empty() && !site["worker_of"].is_string() {
+            *checkout_counts.entry(checkout).or_default() += 1;
+        }
+    }
+    let mut groups: BTreeMap<&str, BTreeMap<&str, Vec<usize>>> = BTreeMap::new();
+    let mut ungrouped = Vec::new();
     for (index, site) in sites(s).iter().enumerate() {
         if site["worker_of"].is_string()
             || !matches_query(site, &query)
-            || !inside(site, &s.projects.folder)
+            || (s.projects.filter == Filter::Running && site["running"] != true)
+            || (s.projects.filter == Filter::Favorites
+                && !s.layout.favorites.contains(string(site, "id")))
         {
             continue;
         }
-        if site["running"] == true {
-            running.push(Entry::Site(index));
+        let repository = string(site, "repository_path");
+        let checkout = string(site, "checkout_path");
+        if repository.is_empty() || checkout.is_empty() {
+            ungrouped.push(index);
         } else {
             groups
-                .entry(display_name(site).into())
+                .entry(repository)
                 .or_default()
-                .push(Entry::Site(index));
+                .entry(checkout)
+                .or_default()
+                .push(index);
         }
     }
-    let services = instances(s)
+    let mut rows = Vec::new();
+    for (repository, checkouts) in groups {
+        let repo_key = format!("repo:{repository}");
+        let count = checkouts.values().map(Vec::len).sum();
+        let repo_folded = s.layout.folded_projects.contains(&repo_key) && !show_all_matches;
+        let title = std::path::Path::new(repository)
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or(repository)
+            .to_owned();
+        if !compact {
+            rows.push(Entry::Heading(repo_key, title, count, repo_folded));
+        }
+        if repo_folded && !compact {
+            continue;
+        }
+        for (checkout, projects) in checkouts {
+            let single = checkout_counts.get(checkout) == Some(&1);
+            if !single && !compact {
+                let key = format!("checkout:{checkout}");
+                let folded = s.layout.folded_projects.contains(&key) && !show_all_matches;
+                let branch = string(&sites(s)[projects[0]], "branch");
+                let title = if branch.is_empty() {
+                    std::path::Path::new(checkout)
+                        .file_name()
+                        .and_then(|v| v.to_str())
+                        .unwrap_or(checkout)
+                } else {
+                    branch
+                };
+                rows.push(Entry::Heading(
+                    key,
+                    title.to_owned(),
+                    projects.len(),
+                    folded,
+                ));
+                if folded {
+                    continue;
+                }
+            }
+            rows.extend(projects.into_iter().map(|index| Entry::Site(index, single)));
+        }
+    }
+    rows.extend(ungrouped.into_iter().map(|index| Entry::Site(index, false)));
+    let services: Vec<_> = instances(s)
         .iter()
         .enumerate()
-        .filter_map(|(i, instance)| matches_query(instance, &query).then_some(Entry::Service(i)))
-        .collect::<Vec<_>>();
-    let mut rows = Vec::new();
-    let mut append = |name: &str, list: Vec<Entry>| {
-        if !list.is_empty() {
-            if !compact {
-                rows.push(Entry::Heading(name.to_owned(), list.len()));
-            }
-            rows.extend(list);
-        }
-    };
-    append(
-        s.tr("Running sites", "켜진 사이트", "起動中のサイト"),
-        running,
-    );
-    for (name, rows) in groups {
-        append(&name, rows);
+        .filter_map(|(i, instance)| {
+            (matches_query(instance, &query)
+                && (s.projects.filter == Filter::All
+                    || (s.projects.filter == Filter::Running && instance["status"] == "running")))
+                .then_some(Entry::Service(i))
+        })
+        .collect();
+    if !services.is_empty() && !compact {
+        rows.push(Entry::Heading(
+            "services".into(),
+            s.tr("Databases & services", "DB와 서비스", "DB とサービス")
+                .into(),
+            services.len(),
+            false,
+        ));
     }
-    append(
-        s.tr("Databases & services", "DB와 서비스", "DB とサービス"),
-        services,
-    );
+    rows.extend(services);
     rows
 }
+
+pub fn prune_folds(s: &mut State) {
+    let Some(sites) = s.snapshot["projects"].as_array() else {
+        return;
+    };
+    s.layout.folded_projects.retain(|key| {
+        let Some((kind, path)) = key.split_once(':') else {
+            return false;
+        };
+        let field = if kind == "repo" {
+            "repository_path"
+        } else {
+            "checkout_path"
+        };
+        sites.iter().any(|site| string(site, field) == path)
+    });
+}
+
+pub fn reveal(s: &mut State, id: &str) {
+    s.projects.reset_search();
+    if let Some(site) = lookup(s, id) {
+        let repository = format!("repo:{}", string(site, "repository_path"));
+        let checkout = format!("checkout:{}", string(site, "checkout_path"));
+        s.layout.folded_projects.remove(&repository);
+        s.layout.folded_projects.remove(&checkout);
+    }
+}
+
 pub fn row_offset(s: &State, id: &str) -> f32 {
     let selected = id
         .strip_prefix("service:")
@@ -236,6 +309,12 @@ pub fn row_offset(s: &State, id: &str) -> f32 {
 }
 
 fn short_status(s: &State, site: &Value) -> String {
+    if site["stopping"] == true {
+        return s.tr("Stopping", "종료 중", "停止中").into();
+    }
+    if site["starting"] == true {
+        return s.tr("Starting", "시작 중", "起動中").into();
+    }
     if site["running"] != true {
         return s.tr("Stopped", "꺼짐", "停止中").into();
     }
@@ -265,7 +344,7 @@ fn symbol(v: &Value, service: bool) -> (&'static str, Color) {
     }
     match string(v, "runtime") {
         "supabase" => ("database", Color::srgb(0x68e6b2)),
-        "docker" | "compose" => ("box", Color::srgb(0x83bfff)),
+        "docker" | "docker-php" | "docker-php-mix" | "compose" => ("box", Color::srgb(0x83bfff)),
         _ => match string(v, "framework").to_lowercase().as_str() {
             "laravel" | "lumen" => ("box", Color::srgb(0xff838a)),
             "next" | "next.js" | "vite" | "astro" | "nuxt" | "react" | "vue" => {
@@ -276,19 +355,51 @@ fn symbol(v: &Value, service: bool) -> (&'static str, Color) {
     }
 }
 fn entry_view(s: &State, p: Palette, entry: &Entry, compact: bool) -> El {
-    let (v, service) = match entry {
-        Entry::Heading(name, n) => {
-            return row()
-                .h(entry.height(s))
-                .center_y()
-                .px(4.)
-                .pt(4.)
-                .gap(5.)
-                .child(bold(name, 12., p.muted).grow(1.).min_w(0.))
-                .child(label(n.to_string(), 11.5, p.muted));
+    let (v, service, single) = match entry {
+        Entry::Heading(key, name, n, folded) => {
+            let key = key.clone();
+            let toggle = key != "services";
+            return col().w_full().child(
+                control_row()
+                    .key(format!("group-{key}"))
+                    .h(entry.height(s))
+                    .px(4.)
+                    .pl(if key.starts_with("checkout:") {
+                        16.
+                    } else {
+                        4.
+                    })
+                    .pt(4.)
+                    .gap(5.)
+                    .role("button")
+                    .focusable(toggle)
+                    .label(name.clone())
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        if toggle {
+                            if !s.layout.folded_projects.remove(&key) {
+                                s.layout.folded_projects.insert(key.clone());
+                            }
+                            s.save_layout();
+                            s.finish_action(tx);
+                        }
+                    })
+                    .child(label(
+                        if !toggle {
+                            ""
+                        } else if *folded {
+                            "▸"
+                        } else {
+                            "▾"
+                        },
+                        12.,
+                        p.muted,
+                    ))
+                    .child(bold(name, 12., p.muted).grow(1.).min_w(0.))
+                    .child(label(n.to_string(), 11.5, p.muted)),
+            );
         }
-        Entry::Site(i) => (&sites(s)[*i], false),
-        Entry::Service(i) => (&instances(s)[*i], true),
+        Entry::Site(i, single) => (&sites(s)[*i], false, *single),
+        Entry::Service(i) => (&instances(s)[*i], true, false),
     };
     let id = string(v, "id");
     let node = if service {
@@ -299,30 +410,17 @@ fn entry_view(s: &State, p: Palette, entry: &Entry, compact: bool) -> El {
     let selected = s.traffic.node() == Some(&node);
     let running = v["running"] == true || v["status"] == "running";
     let branch = string(v, "branch");
-    let name = display_name(v);
-    let basename = std::path::Path::new(string(v, "path"))
-        .file_name()
-        .and_then(|v| v.to_str())
-        .unwrap_or("");
-    let title = if !service && !running && !branch.is_empty() && !compact {
+    let name = string(v, "name");
+    let title = if !service && !branch.is_empty() && single && !compact {
         branch
     } else {
         name
     };
-    let subtitle = if service {
-        format!("{} · {}", string(v, "kind"), v["port"])
-    } else if !running && !branch.is_empty() {
-        format!("{} · {}", basename, string(v, "framework"))
-    } else if !branch.is_empty() {
-        branch.into()
-    } else {
-        string(v, "framework").into()
-    };
     let (glyph, tone) = symbol(v, service);
     let logo = if service {
-        crate::technology::logo(string(v, "kind"), 20., true, 1.)
+        crate::technology::logo(string(v, "kind"), 20., p.dark, 1.)
     } else {
-        crate::technology::project(v, 20., true, 1.)
+        crate::technology::project(v, 20., p.dark, 1.)
     };
     let img = el()
         .size(22., 22.)
@@ -333,7 +431,7 @@ fn entry_view(s: &State, p: Palette, entry: &Entry, compact: bool) -> El {
                 .size(9., 9.)
                 .radius(5.)
                 .fill(if running {
-                    Color::srgb(0x47d699)
+                    p.green
                 } else {
                     Color::srgb(0x838ca3)
                 })
@@ -354,7 +452,13 @@ fn entry_view(s: &State, p: Palette, entry: &Entry, compact: bool) -> El {
     let mut body = if compact {
         col().center().gap(3.)
     } else {
-        row().px(9.).center_y().gap(9.)
+        control_row()
+            .pl(if !service && !string(v, "repository_path").is_empty() {
+                if single { 14. } else { 25. }
+            } else {
+                8.
+            })
+            .gap(9.)
     };
     body = body
         .key(entry.key(s))
@@ -375,29 +479,60 @@ fn entry_view(s: &State, p: Palette, entry: &Entry, compact: bool) -> El {
         let short = if service || branch.is_empty() {
             title
         } else {
-            branch.rsplit('/').next().unwrap_or(title)
+            branch
         };
         body = body.child(label(short, 10.5, p.ink).w(54.));
     } else {
-        body = body.child(
-            col()
-                .w(0.)
-                .grow(1.)
-                .gap(3.)
-                .child(bold(title, 13.5, p.ink))
-                .child(label(subtitle, 11.5, p.muted)),
-        );
+        body = body.child(col().w(0.).grow(1.).gap(3.).child(bold(title, 13.5, p.ink)));
     }
-    let mut card = row()
+    let mut card = control_row()
         .w_full()
         .h(entry.height(s) - if s.layout.dense { 4. } else { 6. })
-        .center_y()
-        .fill(if selected { p.soft } else { p.card })
-        .border(1., if selected { p.accent } else { p.line })
+        .fill(if selected { p.soft } else { Color::TRANSPARENT })
+        .border(
+            1.,
+            if selected {
+                p.accent
+            } else {
+                Color::TRANSPARENT
+            },
+        )
         .radius(8.)
         .hover(p.hover)
         .child(body);
-    if !service && !compact {
+    let favorite = s.layout.favorites.contains(id);
+    if !service && !compact && (selected || favorite) {
+        let key = id.to_owned();
+        let title = if favorite {
+            s.tr(
+                "Remove from favorites",
+                "즐겨찾기 해제",
+                "お気に入りから削除",
+            )
+        } else {
+            s.tr("Add to favorites", "즐겨찾기 추가", "お気に入りに追加")
+        };
+        card = card.child(
+            tool(
+                format!("favorite-{id}"),
+                "star",
+                title,
+                Palette {
+                    ink: if favorite { p.orange } else { p.muted },
+                    ..p
+                },
+                move |s| {
+                    if !s.layout.favorites.remove(&key) {
+                        s.layout.favorites.insert(key.clone());
+                    }
+                    s.save_layout();
+                },
+            )
+            .checked(favorite)
+            .size(23., 26.),
+        );
+    }
+    if !service && !compact && (selected || running || v["idle_override"] == 0) {
         let key = id.to_owned();
         let pinned = v["idle_override"] == 0;
         if running
@@ -425,11 +560,7 @@ fn entry_view(s: &State, p: Palette, entry: &Entry, compact: bool) -> El {
                 if pinned { "timer-off" } else { "timer" },
                 tip,
                 Palette {
-                    ink: if pinned {
-                        Color::srgb(0x64eedc)
-                    } else {
-                        p.muted
-                    },
+                    ink: if pinned { p.accent } else { p.muted },
                     ..p
                 },
                 move |s| {
@@ -445,37 +576,20 @@ fn entry_view(s: &State, p: Palette, entry: &Entry, compact: bool) -> El {
 }
 
 pub fn sidebar(s: &State, p: Palette, width: f32, compact: bool) -> El {
-    let (top, bottom) = if s.layout.theme == 3 {
-        (0x382157, 0x1b1234)
-    } else if p.dark {
-        (0x162139, 0x0f1525)
-    } else {
-        (0x24345b, 0x111d36)
-    };
     let ink = Palette {
-        bg: Color::srgb(bottom),
-        sidebar: Color::srgb(top),
-        card: Color::WHITE.alpha(0.055),
-        field: Color::WHITE.alpha(0.10),
-        soft: Color::srgb(0x385794),
-        accent: Color::srgb(0x81b6ff),
-        line: Color::WHITE.alpha(0.11),
-        muted: Color::srgb(0xbac6e0),
-        ink: Color::WHITE,
-        hover: Color::WHITE.alpha(0.13),
+        hover: p.ink.alpha(0.06),
         ..p
     };
     let mut side = col()
         .key("sidebar")
         .w(width)
         .h_full()
-        .gradient(ink.sidebar, ink.bg)
+        .fill(ink.sidebar)
         .px(if compact { 7. } else { 11. })
         .pb(8.);
-    let mut title = row()
+    let mut title = control_row()
         .key("nav-traffic")
         .h(52.)
-        .center_y()
         .gap(8.)
         .window_drag();
     if compact {
@@ -498,9 +612,9 @@ pub fn sidebar(s: &State, p: Palette, width: f32, compact: bool) -> El {
             .child(tool(
                 "sidebar-add",
                 "plus",
-                s.tr("Project folders", "폴더 추가", "フォルダを追加"),
+                s.tr("Add folder", "폴더 추가", "フォルダを追加"),
                 ink,
-                folder,
+                State::pick_folder,
             ));
     }
     side = side
@@ -521,36 +635,33 @@ pub fn sidebar(s: &State, p: Palette, width: f32, compact: bool) -> El {
             )
             .key("site-search"),
         );
-        let roots = s.snapshot["roots"]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice);
-        if roots.len() > 1 {
-            let mut filter = row()
-                .key("folder-scopes")
-                .gap(3.)
-                .h(35.)
-                .center_y()
-                .scroll_x()
-                .child(choice(
-                    "root-all",
-                    s.tr("All", "전체", "すべて"),
-                    s.projects.folder.is_empty(),
-                    ink,
-                    |s| s.projects.folder.clear(),
-                ));
-            for (i, root) in roots.iter().enumerate() {
-                let path = string(root, "path").to_owned();
-                let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
-                filter = filter.child(choice(
-                    format!("root-{i}"),
-                    name,
-                    s.projects.folder == path,
-                    ink,
-                    move |s| s.projects.folder = path.clone(),
-                ));
-            }
-            side = side.child(filter);
+        let mut filters = control_row()
+            .key("project-filters")
+            .h(38.)
+            .gap(2.)
+            .scroll_x();
+        for (key, title, filter) in [
+            ("filter-all", s.tr("All", "전체", "すべて"), Filter::All),
+            (
+                "filter-running",
+                s.tr("Running", "실행 중", "起動中"),
+                Filter::Running,
+            ),
+            (
+                "filter-favorites",
+                s.tr("Favorites", "즐겨찾기", "お気に入り"),
+                Filter::Favorites,
+            ),
+        ] {
+            filters = filters.child(choice(
+                key,
+                title,
+                s.projects.filter == filter,
+                ink,
+                move |s| s.projects.filter = filter,
+            ));
         }
+        side = side.child(filters);
     }
     let list: Rc<[Entry]> = entries(s, compact).into();
     let mut scroll = col()
@@ -587,7 +698,7 @@ pub fn sidebar(s: &State, p: Palette, width: f32, compact: bool) -> El {
                     ink,
                     move |s| {
                         if empty {
-                            folder(s)
+                            s.pick_folder()
                         } else {
                             s.projects.reset_search()
                         }
@@ -618,7 +729,7 @@ pub fn sidebar(s: &State, p: Palette, width: f32, compact: bool) -> El {
                     .virtual_fill(rune::VirtualFill::Eager),
             );
     }
-    let mut action = row()
+    let mut action = control_row()
         .key("nav-services")
         .label(s.tr("Manage services", "서비스 관리", "サービス管理"))
         .role("button")
@@ -626,7 +737,6 @@ pub fn sidebar(s: &State, p: Palette, width: f32, compact: bool) -> El {
         .radius(7.)
         .focusable(true)
         .gap(7.)
-        .center_y()
         .hover(ink.hover)
         .on_press(|s: &mut State, tx: &mut Tx| {
             s.navigate(Page::Services);
@@ -653,6 +763,9 @@ pub fn sidebar(s: &State, p: Palette, width: f32, compact: bool) -> El {
 }
 
 fn action(s: &State, p: Palette, site: &Value, key: &str) -> El {
+    if site["starting"] == true || site["stopping"] == true {
+        return icon("timer", 16., p.muted);
+    }
     let id = string(site, "id").to_owned();
     let trusted = site["trusted"] == true;
     let running = site["running"] == true;
@@ -695,8 +808,7 @@ fn log_action(s: &State, p: Palette, id: &str, title: &str, key: &str) -> El {
     .border(1., p.line)
 }
 fn panel_title(s: &State, p: Palette, title: &str) -> El {
-    row()
-        .center_y()
+    control_row()
         .gap(6.)
         .child(bold(title, 15., p.ink).min_w(0.).grow(1.))
         .child(
@@ -715,7 +827,7 @@ fn panel_title(s: &State, p: Palette, title: &str) -> El {
 }
 fn copy_line(s: &State, p: Palette, caption: &str, address: &str, open: bool) -> El {
     let address = address.to_owned();
-    let mut item = row().center_y().gap(5.).w_full().child(if open {
+    let mut item = control_row().gap(5.).w_full().child(if open {
         let url = address.clone();
         label(caption, 12.5, p.accent)
             .key("open-project")
@@ -744,13 +856,57 @@ fn copy_line(s: &State, p: Palette, caption: &str, address: &str, open: bool) ->
     ));
     item
 }
+fn runtime_title<'a>(s: &State, value: &'a str) -> &'a str {
+    match value {
+        "docker-php-mix" => "Docker · Laravel + Mix",
+        "docker-php" => "Docker · Laravel",
+        "docker" => "Dockerfile",
+        "compose" => "Docker Compose",
+        "process" => s.tr("Local process", "로컬 프로세스", "ローカルプロセス"),
+        "external" => s.tr("External", "외부 서비스", "外部サービス"),
+        "supabase" => "Supabase",
+        other => other,
+    }
+}
+
+fn runtime_details(s: &State, p: Palette, site: &Value, mut panel: El) -> El {
+    let runtime = runtime_title(s, string(site, "runtime"));
+    let engine = string(site, "engine_name");
+    let image = string(site, "runtime_image");
+    let summary = [runtime, engine]
+        .into_iter()
+        .filter(|v| !v.is_empty())
+        .collect::<Vec<_>>()
+        .join("  ·  ");
+    if !summary.is_empty() {
+        panel = panel.child(label(summary, 12., p.muted).key("runtime-summary").wrap());
+    }
+    if !image.is_empty() {
+        panel = panel.child(
+            mono(image, 12., p.muted)
+                .key("runtime-image")
+                .wrap_anywhere(),
+        );
+    }
+    if let Some(version) = site["node_version"].as_str() {
+        panel = panel.child(mono(format!("Node.js {version}"), 12., p.muted).key("runtime-node"));
+    }
+    if let Some(script) = site["asset_build"].as_str() {
+        panel = panel.child(
+            mono(format!("node:22-alpine  ·  {script}"), 12., p.muted)
+                .key("runtime-assets")
+                .wrap_anywhere(),
+        );
+    }
+    panel
+}
+
 fn site_panel(s: &State, p: Palette, site: &Value) -> El {
     let name = display_name(site);
     let id = string(site, "id");
     let is_trusted = site["trusted"] == true;
-    let mut actions = row()
+    let mut actions = control_row()
         .gap(6.)
-        .center_y()
         .child(action(s, p, site, "project-action"))
         .child(log_action(s, p, id, name, "open-log"));
     if is_trusted {
@@ -780,6 +936,60 @@ fn site_panel(s: &State, p: Palette, site: &Value) -> El {
         .child(panel_title(s, p, name))
         .child(label(sub, 12., p.muted))
         .child(actions);
+    info = runtime_details(s, p, site, info);
+    if let Some(error) = site["startup_error"].as_str().filter(|e| !e.is_empty()) {
+        info = info.child(label(error, 12., p.red).key("startup-error").wrap());
+    }
+    if site["running"] != true
+        && site["starting"] != true
+        && site["stopping"] != true
+        && let Some(options) = site["runtime_options"].as_array().filter(|v| !v.is_empty())
+    {
+        let automatic = s.tr("Automatic", "자동", "自動");
+        let selected = site["runtime_override"]
+            .as_str()
+            .map(|v| runtime_title(s, v))
+            .unwrap_or(automatic);
+        let project_id = id.to_owned();
+        let mut choices: Vec<settings::controls::OptionAction> = vec![(
+            "auto".into(),
+            automatic.into(),
+            Box::new(move |s| s.request("runtime", json!({"id":project_id,"runtime":null}))),
+        )];
+        for option in options.iter().filter_map(|v| v.as_str()) {
+            let choice = option.to_owned();
+            let project_id = id.to_owned();
+            choices.push((
+                choice.clone(),
+                runtime_title(s, &choice).to_owned(),
+                Box::new(move |s| s.request("runtime", json!({"id":project_id,"runtime":choice}))),
+            ));
+        }
+        let hint = s.tr(
+            "Changing the runtime revokes trust. Review the project before starting again.",
+            "실행 방식을 바꾸면 신뢰가 해제됩니다. 다시 시작하기 전에 프로젝트를 검토하세요.",
+            "実行方式を変更すると信頼が解除されます。再起動前にプロジェクトを確認してください。",
+        );
+        info = info
+            .child(
+                control_row()
+                    .key("runtime-choice")
+                    .gap(4.)
+                    .child(
+                        label(s.tr("Runtime", "실행 방식", "実行方式"), 12.5, p.ink)
+                            .min_w(0.)
+                            .grow(1.),
+                    )
+                    .child(settings::controls::select(
+                        s,
+                        p,
+                        "site-runtime",
+                        selected,
+                        choices,
+                    )),
+            )
+            .child(label(hint, 12., p.muted).key("runtime-hint").wrap());
+    }
     let current = site["idle_override"].as_u64();
     let base = s.snapshot["idle_minutes"]
         .as_u64()
@@ -831,8 +1041,7 @@ fn site_panel(s: &State, p: Palette, site: &Value) -> El {
     })
     .collect();
     info = info.child(
-        row()
-            .center_y()
+        control_row()
             .gap(4.)
             .child(
                 label(s.tr("Auto-stop", "자동 종료", "自動停止"), 12.5, p.ink)
@@ -852,9 +1061,15 @@ fn site_panel(s: &State, p: Palette, site: &Value) -> El {
         if domain.is_empty() {
             domain = url;
         }
-        info = info
-            .child(el().h(1.).fill(p.line))
-            .child(copy_line(s, p, domain, url, true));
+        info = info.child(el().h(1.).fill(p.line));
+        if let Some(docs) = site["open_url"].as_str() {
+            let caption = format!("Swagger UI  ·  {}", string(site, "open_path"));
+            info = info
+                .child(copy_line(s, p, &caption, docs, true).key("open-api-docs"))
+                .child(copy_line(s, p, domain, url, false).key("api-origin"));
+        } else {
+            info = info.child(copy_line(s, p, domain, url, true));
+        }
     }
     info = info.child(
         text(string(site, "path").to_owned())
@@ -873,8 +1088,7 @@ fn site_panel(s: &State, p: Palette, site: &Value) -> El {
             let key = string(worker, "id");
             let name = string(worker, "name");
             info = info.child(
-                row()
-                    .center_y()
+                control_row()
                     .gap(6.)
                     .child(
                         el().size(7., 7.)
@@ -912,12 +1126,11 @@ fn site_panel(s: &State, p: Palette, site: &Value) -> El {
                 s.tr("Review", "검토 필요", "要確認").into()
             };
             info = info.child(
-                row()
+                control_row()
                     .key(format!("dependency-{id}"))
                     .role("button")
                     .focusable(true)
                     .label(title.to_owned())
-                    .center_y()
                     .h(26.)
                     .gap(5.)
                     .radius(5.)
@@ -934,12 +1147,14 @@ fn site_panel(s: &State, p: Palette, site: &Value) -> El {
     }
     if is_trusted {
         let key = id.to_owned();
-        info = info.child(el().h(1.).fill(p.line)).child(danger(
-            "revoke-trust",
-            s.tr("Revoke trust", "신뢰 취소", "信頼を解除"),
-            p,
-            move |s| s.request("revoke", json!({"id":key})),
-        ));
+        info = info
+            .child(el().key("trust-divider").h(1.).fill(p.line))
+            .child(danger(
+                "revoke-trust",
+                s.tr("Revoke trust", "신뢰 취소", "信頼を解除"),
+                p,
+                move |s| s.request("revoke", json!({"id":key})),
+            ));
     }
     info
 }
@@ -948,7 +1163,7 @@ fn service_panel(s: &State, p: Palette, v: &Value) -> El {
     let name = string(v, "name");
     let running = v["status"] == "running";
     let id = key.clone();
-    let mut header = row().center_y().gap(6.);
+    let mut header = control_row().gap(6.);
     if !s.busy && matches!(string(v, "status"), "running" | "stopped" | "missing") {
         header = header.child(
             tool(
@@ -1086,6 +1301,14 @@ pub fn review(s: &State, p: Palette) -> El {
                 .wrap_anywhere()
                 .selectable(true),
             );
+        details = runtime_details(s, p, site, details);
+        if site["asset_build"].is_string() {
+            details=details.child(label(s.tr(
+                "Missing Mix files will be built in Docker. The build installs locked dependencies and runs the frontend script with read-only source files.",
+                "누락된 Mix 파일은 Docker에서 빌드합니다. 잠금 파일에 지정된 패키지를 설치하고 소스를 읽기 전용으로 연결해 프런트엔드 스크립트를 실행합니다.",
+                "不足した Mix ファイルは Docker でビルドします。ロックファイルの依存関係をインストールし、ソースを読み取り専用で接続してビルドを実行します。"
+            ),12.,p.muted).wrap());
+        }
         let dependencies = joined(site, "depends_on", ", ");
         if !dependencies.is_empty() {
             details = details.child(
@@ -1101,7 +1324,13 @@ pub fn review(s: &State, p: Palette) -> El {
             );
         }
         let only_id = id.clone();
-        let guidance = if site["worker_of"].is_string() {
+        let guidance = if site["asset_build"].is_string() || site["runtime"] == "docker-php" {
+            s.tr(
+                "Review the Dockerfile before trusting this checkout. The app can write to storage and bootstrap/cache.",
+                "신뢰하기 전에 Dockerfile을 검토하세요. 앱은 storage와 bootstrap/cache에 쓸 수 있습니다.",
+                "信頼する前に Dockerfile を確認してください。アプリは storage と bootstrap/cache に書き込めます。",
+            )
+        } else if site["worker_of"].is_string() {
             s.tr(
                 "This worker runs as you and may consume queued jobs or run scheduled tasks. Check its database and queue targets first.",
                 "Worker는 내 계정으로 큐의 작업을 가져가거나 예약 작업을 실행할 수 있습니다. 연결할 DB와 큐를 먼저 확인하세요.",
@@ -1114,27 +1343,34 @@ pub fn review(s: &State, p: Palette) -> El {
                 "信頼したサイトは自分の権限で実行できます。コマンドと依存サービスを確認してください。",
             )
         };
-        let controls = row()
-            .gap(8.)
-            .child(spacer())
-            .child(button(
-                "cancel-trust",
-                s.tr("Cancel", "취소", "キャンセル"),
-                p,
-                |s| s.navigate(Page::Traffic),
-            ))
-            .child(button(
-                "trust-only",
-                s.tr("Trust only", "신뢰만 하기", "信頼のみ"),
-                p,
-                move |s| s.request("trust-only", json!({"id":only_id})),
-            ))
-            .child(primary(
-                "confirm-trust",
-                s.tr("Trust and start", "신뢰하고 시작", "信頼して起動"),
-                p,
-                move |s| s.request("trust", json!({"id":id})),
-            ));
+        let controls = control_row().gap(8.).child(spacer()).child(button(
+            "cancel-trust",
+            s.tr("Cancel", "취소", "キャンセル"),
+            p,
+            |s| s.navigate(Page::Traffic),
+        ));
+        let controls = if s.busy {
+            controls.child(
+                label(s.tr("Working…", "처리 중…", "処理中…"), 13., p.muted).key("trust-pending"),
+            )
+        } else {
+            controls
+                .child(button(
+                    "trust-only",
+                    s.tr("Trust only", "신뢰만 하기", "信頼のみ"),
+                    p,
+                    move |s| s.request("trust-only", json!({"id":only_id})),
+                ))
+                .child(primary(
+                    "confirm-trust",
+                    s.tr("Trust and start", "신뢰하고 시작", "信頼して起動"),
+                    p,
+                    move |s| {
+                        s.navigate(Page::Traffic);
+                        s.request("trust", json!({"id":id}));
+                    },
+                ))
+        };
         content = content
             .child(bold(
                 s.tr("Review before starting", "실행 전 확인", "起動前の確認"),
@@ -1149,10 +1385,30 @@ pub fn review(s: &State, p: Palette) -> El {
 }
 
 pub fn logs(s: &State, p: Palette) -> El {
-    let data = s.projects.log.as_ref();
-    let title = data.map_or("", |v| v.title.as_str());
-    let lines = data
-        .map(|v| v.text.as_str())
+    let Some(data) = s.projects.log.as_ref() else {
+        return col()
+            .key("logs-empty")
+            .center()
+            .gap(10.)
+            .child(icon("log", 26., p.muted))
+            .child(label(
+                s.tr(
+                    "Select a project or service to view its logs.",
+                    "로그를 볼 프로젝트나 서비스를 선택하세요.",
+                    "ログを表示するプロジェクトまたはサービスを選択します。",
+                ),
+                13.,
+                p.muted,
+            ))
+            .child(button(
+                "choose-log-target",
+                s.tr("Find project", "프로젝트 찾기", "プロジェクトを検索"),
+                p,
+                State::open_palette,
+            ));
+    };
+    let title = data.title.as_str();
+    let lines = Some(data.text.as_str())
         .filter(|t| !t.is_empty())
         .unwrap_or(s.tr("No logs yet", "로그가 없습니다.", "ログはありません。"));
     col()
@@ -1160,8 +1416,7 @@ pub fn logs(s: &State, p: Palette) -> El {
         .padding(16.)
         .gap(12.)
         .child(
-            row()
-                .center_y()
+            control_row()
                 .gap(8.)
                 .child(
                     bold(
@@ -1207,24 +1462,107 @@ pub fn logs(s: &State, p: Palette) -> El {
                 ),
         )
 }
+pub fn edit_folder(s: &mut State, path: String) {
+    let depth = s.snapshot["roots"]
+        .as_array()
+        .and_then(|roots| roots.iter().find(|root| root["path"] == path))
+        .and_then(|root| root["depth"].as_u64())
+        .unwrap_or(2);
+    s.projects.path = TextEdit::new(path);
+    s.projects.depth = depth.min(8) as usize;
+    s.projects.manual_folder = true;
+    s.next_focus = Some("root-path");
+}
+
 pub(crate) fn settings(s: &State, p: Palette, width: f32) -> El {
+    let header = control_row()
+        .child(
+            bold(
+                s.tr("Project folders", "프로젝트 폴더", "プロジェクトフォルダ"),
+                16.,
+                p.ink,
+            )
+            .grow(1.)
+            .min_w(0.),
+        )
+        .child(primary(
+            "browse",
+            s.tr("Choose folder…", "Finder에서 폴더 선택…", "フォルダを選択…"),
+            p,
+            State::pick_folder,
+        ));
+    let mut body = col()
+        .w(width.min(680.))
+        .gap(12.)
+        .pt(8.)
+        .child(header)
+        .child(
+            label(
+                s.tr(
+                    "Review detected apps and Git worktrees before adding a folder.",
+                    "폴더를 선택하면 등록하기 전에 앱과 Git 작업 트리를 확인할 수 있습니다.",
+                    "登録前に検出されたアプリと Git ワークツリーを確認できます。",
+                ),
+                12.,
+                p.muted,
+            )
+            .wrap(),
+        );
+    if s.projects.manual_folder {
+        body = body.child(manual_folder(s, p));
+    } else {
+        body = body.child(control_row().child(button(
+            "manual-folder",
+            s.tr("Enter path manually", "경로 직접 입력", "パスを手動で入力"),
+            p,
+            |s| edit_folder(s, String::new()),
+        )));
+    }
+    if s.snapshot["roots"].as_array().is_none_or(Vec::is_empty) {
+        return body;
+    }
     let mut folders = group(p);
     for root in s.snapshot["roots"].as_array().into_iter().flatten() {
         let folder = string(root, "path").to_owned();
         let depth = root["depth"].as_u64().unwrap_or(2);
-        let mut line = row()
+        let mut line = control_row()
             .w_full()
             .gap(11.)
-            .center_y()
             .child(icon("folder", 21., p.accent))
             .child(
                 col()
                     .w(0.)
                     .grow(1.)
                     .gap(3.)
-                    .child(label(&folder, 13., p.ink).selectable(true))
+                    .child(
+                        label(&folder, 13., p.ink)
+                            .help(folder.clone())
+                            .selectable(true),
+                    )
                     .child(label(
-                        format!("{}  {depth}", s.tr("Depth", "깊이", "深さ")),
+                        if depth == 0 {
+                            s.tr(
+                                "Selected folder only",
+                                "선택한 폴더만",
+                                "選択したフォルダのみ",
+                            )
+                            .to_owned()
+                        } else {
+                            match s.lang {
+                                crate::Language::English if depth == 1 => {
+                                    "Include direct subfolders".into()
+                                }
+                                crate::Language::English => {
+                                    format!("Include up to {depth} levels of subfolders")
+                                }
+                                crate::Language::Korean => {
+                                    format!("하위 폴더 {depth}단계까지 검색")
+                                }
+                                crate::Language::Japanese => {
+                                    format!("サブフォルダを {depth} 階層まで検索")
+                                }
+                            }
+                        },
                         11.5,
                         p.muted,
                     )),
@@ -1262,10 +1600,7 @@ pub(crate) fn settings(s: &State, p: Palette, width: f32) -> El {
                     format!("edit-{folder}"),
                     s.tr("Edit", "편집", "編集"),
                     p,
-                    move |s| {
-                        s.projects.picked(edit.clone());
-                        s.projects.depth = depth.min(8) as usize;
-                    },
+                    move |s| edit_folder(s, edit.clone()),
                 ))
                 .child(button(
                     format!("remove-{folder}"),
@@ -1277,7 +1612,11 @@ pub(crate) fn settings(s: &State, p: Palette, width: f32) -> El {
         }
         folders = folders.child(el().h(1.).fill(p.line));
     }
-    let mut levels = row().gap(2.).padding(3.).radius(8.).fill(p.sidebar);
+    body.child(folders)
+}
+
+fn manual_folder(s: &State, p: Palette) -> El {
+    let mut levels = control_row().gap(2.).padding(3.).radius(8.).fill(p.sidebar);
     for depth in 0..=8 {
         levels = levels.child(
             choice(
@@ -1293,40 +1632,37 @@ pub(crate) fn settings(s: &State, p: Palette, width: f32) -> El {
     let update = s.snapshot["roots"]
         .as_array()
         .is_some_and(|v| v.iter().any(|root| root["path"] == s.projects.path.text));
-    folders = folders
+    let folders = group(p)
         .child(
-            row()
-                .center_y()
-                .gap(8.)
-                .child(
-                    field(
-                        "root-path",
-                        &s.projects.path,
-                        s.tr("Folder path", "폴더 경로", "フォルダのパス"),
-                        p,
-                        path,
-                    )
-                    .w(0.)
-                    .grow(1.),
-                )
-                .child(button(
-                    "browse",
-                    s.tr("Choose…", "선택…", "選択…"),
-                    p,
-                    |s| s.pick_folder(),
-                )),
+            field(
+                "root-path",
+                &s.projects.path,
+                s.tr("Folder path", "폴더 경로", "フォルダのパス"),
+                p,
+                path,
+            )
+            .w_full(),
         )
         .child(
-            row()
-                .center_y()
+            control_row()
                 .gap(12.)
                 .child(label(
                     s.tr("Scan depth", "검색 깊이", "検索の深さ"),
                     13.,
                     p.ink,
                 ))
-                .child(levels)
-                .child(rune::spacer())
+                .child(levels),
+        )
+        .child(
+            control_row()
+                .gap(8.)
+                .child(spacer())
+                .child(button(
+                    "cancel-edit-folder",
+                    s.tr("Cancel", "취소", "キャンセル"),
+                    p,
+                    |s| s.projects.finish_edit(),
+                ))
                 .child(primary(
                     "add-root",
                     if update {
@@ -1350,17 +1686,7 @@ pub(crate) fn settings(s: &State, p: Palette, width: f32) -> El {
         "깊이 0은 선택한 폴더만 검색합니다. 깊이를 1씩 높이면 하위 폴더를 한 단계 더 검색합니다.",
         "深さ 0 は選択したフォルダのみを検索します。1 増やすごとに検索する階層が 1 つ増えます。",
     );
-    col()
-        .w(width.min(680.))
-        .gap(10.)
-        .pt(8.)
-        .child(bold(
-            s.tr("Project folders", "프로젝트 폴더", "プロジェクトフォルダ"),
-            16.,
-            p.ink,
-        ))
-        .child(folders)
-        .child(label(help, 12., p.muted).wrap())
+    folders.child(label(help, 12., p.muted).wrap())
 }
 
 #[cfg(test)]
@@ -1369,17 +1695,56 @@ mod tests {
     #[test]
     fn filters_respect_folder_boundaries_branch_domain_and_search() {
         let p = json!({"name":"App","path":"/work/app","branch":"topic/fix","domain":"app.localhost","framework":"Rust","running":true});
-        assert!(inside(&p, "/work") && !inside(&p, "/wor"));
         assert!(matches_query(&p, "rust topic"));
         assert!(matches_query(&p, "app.localhost"));
         assert!(!matches_query(&p, "other"));
     }
     #[test]
-    fn worktrees_are_included_only_in_their_own_and_linked_folders() {
-        let p = json!({"name":"feature-a", "branch":"review/feature-a", "path":"/trees/a", "worktree_group":"Studio", "linked_roots":["/work"]});
-        assert!(inside(&p, "/work") && inside(&p, "/trees"));
-        assert!(!inside(&p, "/wo") && !inside(&p, "/work/other"));
-        assert!(matches_query(&p, "studio review"));
+    fn sidebar_entries_preserve_project_ids_and_filter_workers() {
+        let state = State {
+            snapshot: json!({"projects": [
+                {"id":"running", "name":"App", "running":true},
+                {"id":"stopped", "name":"Other", "running":false},
+                {"id":"worker", "name":"Jobs", "worker_of":"running"}
+            ]}),
+            ..Default::default()
+        };
+        let keys: Vec<_> = entries(&state, false)
+            .iter()
+            .map(|entry| entry.key(&state))
+            .collect();
+        assert!(keys.contains(&"project-running".to_owned()));
+        assert!(keys.contains(&"project-stopped".to_owned()));
+        assert!(!keys.contains(&"project-worker".to_owned()));
+    }
+
+    #[test]
+    fn hierarchy_uses_paths_and_running_filter_keeps_group() {
+        let mut state = State {
+            snapshot: json!({"projects": [
+                {"id":"a", "name":"web", "repository_path":"/one/repo", "checkout_path":"/one/repo", "running":true},
+                {"id":"b", "name":"api", "repository_path":"/one/repo", "checkout_path":"/one/repo", "running":false},
+                {"id":"c", "name":"web", "repository_path":"/two/repo", "checkout_path":"/two/repo", "running":false}
+            ]}),
+            ..Default::default()
+        };
+        let keys = |s: &State| {
+            entries(s, false)
+                .iter()
+                .map(|e| e.key(s))
+                .collect::<Vec<_>>()
+        };
+        assert!(keys(&state).contains(&"group-repo:/one/repo".into()));
+        assert!(keys(&state).contains(&"group-repo:/two/repo".into()));
+        assert!(keys(&state).contains(&"group-checkout:/one/repo".into()));
+        state.projects.filter = Filter::Running;
+        assert!(keys(&state).contains(&"project-a".into()));
+        assert!(!keys(&state).contains(&"project-b".into()));
+        state.projects.filter = Filter::All;
+        state.layout.folded_projects.insert("repo:/one/repo".into());
+        assert!(!keys(&state).contains(&"project-a".into()));
+        reveal(&mut state, "a");
+        assert!(keys(&state).contains(&"project-a".into()));
     }
 
     #[test]

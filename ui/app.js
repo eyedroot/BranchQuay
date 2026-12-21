@@ -1,6 +1,20 @@
 "use strict";
 const words = {
   en: {
+    automatic: "Automatic",
+    dockerEngine: "Docker engine",
+    volumeHint: "Each engine has its own images and volumes. Stop Docker projects and services before switching.",
+    switchEngine: "Switch engines and reset trust for Docker projects?",
+    startEngine: "Start engine",
+    engineLimits: "Colima resources",
+    keepLimits: "Current settings",
+    starting: "Starting…",
+    stopping: "Stopping…",
+    startupError: "Startup error",
+    changeRuntime: "Change runtime and reset project trust?",
+    image: "Base image",
+    buildAssets: "Install locked dependencies and build assets in Docker",
+    localProcess: "Local process",
     sidebar: "Toggle sidebar",
     close: "Close",
     choose: "Browse…",
@@ -45,6 +59,20 @@ const words = {
     noRoots: "No folders added yet.",
   },
   ko: {
+    automatic: "자동",
+    dockerEngine: "Docker 엔진",
+    volumeHint: "엔진마다 이미지와 볼륨이 따로 저장됩니다. 전환 전에 Docker 프로젝트와 서비스를 중지하세요.",
+    switchEngine: "엔진을 변경하고 Docker 프로젝트의 신뢰를 해제할까요?",
+    startEngine: "엔진 시작",
+    engineLimits: "Colima 리소스 설정",
+    keepLimits: "현재 설정 유지",
+    starting: "시작 중…",
+    stopping: "종료 중…",
+    startupError: "시작 오류",
+    changeRuntime: "실행 방식을 변경하고 프로젝트 신뢰를 해제할까요?",
+    image: "기본 이미지",
+    buildAssets: "Docker에서 잠금 파일에 맞춰 의존성 설치 후 빌드",
+    localProcess: "로컬 프로세스",
     sidebar: "사이드바 보기 및 가리기",
     close: "닫기",
     choose: "폴더 선택…",
@@ -87,6 +115,20 @@ const words = {
     noRoots: "추가된 폴더가 없습니다.",
   },
   ja: {
+    automatic: "自動",
+    dockerEngine: "Docker エンジン",
+    volumeHint: "イメージとボリュームはエンジンごとに保存されます。切り替える前に Docker プロジェクトとサービスを停止してください。",
+    switchEngine: "エンジンを切り替えて Docker プロジェクトの信頼を解除しますか？",
+    startEngine: "エンジンを起動",
+    engineLimits: "Colima のリソース",
+    keepLimits: "現在の設定を維持",
+    starting: "起動中…",
+    stopping: "停止中…",
+    startupError: "起動エラー",
+    changeRuntime: "実行方式を変更してプロジェクトの信頼を解除しますか？",
+    image: "ベースイメージ",
+    buildAssets: "Docker で依存関係をインストールしてビルド",
+    localProcess: "ローカルプロセス",
     sidebar: "サイドバーを切り替える",
     close: "閉じる",
     choose: "フォルダを選択…",
@@ -378,6 +420,8 @@ function render() {
       p.framework,
       p.path,
       p.running,
+      p.starting,
+      p.stopping,
       p.branch,
       p.runtime,
       lang,
@@ -418,7 +462,7 @@ function render() {
         info,
         el(
           "span",
-          p.running ? t("runningOption") : t("stopped"),
+          p.starting ? t("starting") : p.stopping ? t("stopping") : p.running ? t("runningOption") : t("stopped"),
           `badge ${p.running ? "on" : ""}`,
         ),
       );
@@ -453,6 +497,15 @@ function highlight() {
       row.setAttribute("aria-pressed", pressed);
   }
 }
+function runtimeTitle(runtime) {
+  return {
+    "docker-php": "Docker · Laravel",
+    "docker-php-mix": "Docker · Laravel + Mix",
+    process: t("localProcess"),
+    docker: "Dockerfile",
+    compose: "Docker Compose",
+  }[runtime] || runtime;
+}
 function detailKey({ requests, ...project }) {
   return JSON.stringify(project);
 }
@@ -469,7 +522,12 @@ function detail(id) {
   const grid = el("div", undefined, "detail-grid");
   for (const [label, value] of [
     [t("path"), p.path],
-    [t("runtime"), p.runtime],
+    [t("runtime"), runtimeTitle(p.runtime)],
+    ...(p.node_version ? [["Node.js", p.node_version]] : []),
+    ...(p.asset_build ? [[t("buildAssets"), p.asset_build]] : []),
+    ...(p.engine_name ? [[t("dockerEngine"), p.engine_name]] : []),
+    ...(p.runtime_image ? [[t("image"), p.runtime_image]] : []),
+    ...(p.startup_error ? [[t("startupError"), p.startup_error]] : []),
     [t("branch"), p.branch || "—"],
     [t("domain"), p.domain || "—"],
     [t("command"), p.command?.join(" ") || "—"],
@@ -480,9 +538,31 @@ function detail(id) {
     grid.append(cell);
   }
   root.append(grid);
+  if (p.runtime_options?.length && !p.running && !p.starting && !p.stopping) {
+    const label = el("label", t("runtime") + " ");
+    const select = el("select");
+    select.id = "project-runtime";
+    for (const value of ["", ...p.runtime_options]) {
+      const name = value ? runtimeTitle(value) : t("automatic");
+      const option = el("option", name);
+      option.value = value;
+      option.selected = value === (p.runtime_override || "");
+      select.append(option);
+    }
+    select.onchange = async () => {
+      if (!window.confirm(t("changeRuntime"))) {
+        select.value = p.runtime_override || "";
+        return;
+      }
+      if (!(await action("runtime", { id, runtime: select.value || null })))
+        select.value = p.runtime_override || "";
+    };
+    label.append(select);
+    root.append(label);
+  }
   if (p.url) {
-    const link = el("a", p.url);
-    link.href = p.url;
+    const link = el("a", p.open_url || p.url);
+    link.href = p.open_url || p.url;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
     root.append(link);
@@ -490,17 +570,24 @@ function detail(id) {
   const actions = el("div", undefined, "actions");
   const run = el(
     "button",
-    p.running ? t("stop") : p.trusted ? t("start") : t("trust"),
+    p.stopping ? t("stopping") : p.starting ? t("starting") : p.running ? t("stop") : p.trusted ? t("start") : t("trust"),
     "primary",
   );
+  run.disabled = p.starting || p.stopping || false;
   run.onclick = async () => {
     if (!p.running && !p.trusted) {
-      if (
-        !window.confirm(
-          `${t("confirm")}\n\n${t("path")}: ${p.path}\n${t("command")}: ${(p.command || []).join(" ")}\n${t("runtime")}: ${p.runtime}\n${t("dependencies")}: ${(p.depends_on || []).join(", ") || "—"}`,
-        )
-      )
-        return;
+      const review = [
+        t("confirm"), "",
+        t("path") + " · " + p.path,
+        t("command") + " · " + ((p.command || []).join(" ") || "—"),
+        t("runtime") + " · " + runtimeTitle(p.runtime),
+        ...(p.engine_name ? [t("dockerEngine") + " · " + p.engine_name] : []),
+        ...(p.runtime_image ? [t("image") + " · " + p.runtime_image] : []),
+        ...(p.node_version ? ["Node.js · " + p.node_version] : []),
+        ...(p.asset_build ? [t("buildAssets") + " · " + p.asset_build] : []),
+        t("dependencies") + " · " + ((p.depends_on || []).join(", ") || "—"),
+      ];
+      if (!window.confirm(review.join("\n"))) return;
       if (!(await action("trust", { id }))) return;
     }
     await action(p.running ? "stop" : "start", { id });

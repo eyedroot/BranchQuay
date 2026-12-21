@@ -4,6 +4,39 @@ type Scene = (&'static str, fn(&mut State));
 pub const SCENES: &[Scene] = &[
     ("projects", projects),
     ("traffic", traffic),
+    ("developer", developer),
+    ("resources", |s| {
+        developer(s);
+        s.navigate(Page::Usage);
+    }),
+    ("incoming", |s| {
+        developer(s);
+        let mut next = s.snapshot.clone();
+        for e in next["events"].as_array_mut().unwrap() {
+            e["id"] = json!(e["id"].as_u64().unwrap() + 100);
+        }
+        s.update_snapshot(next);
+    }),
+    ("single", |s| {
+        projects(s);
+        s.services
+            .receive("services/list", json!({"docker":true,"instances":[]}));
+        let mut next = s.snapshot.clone();
+        next["projects"].as_array_mut().unwrap().truncate(1);
+        s.update_snapshot(next);
+        s.select_node("studio");
+    }),
+    ("import-preview", |s| {
+        developer(s);
+        import::begin(s, "/Projects/Studio".into());
+        let sites: Vec<_> = projects::sites(s).iter().take(4).cloned().collect();
+        import::receive(
+            s,
+            Ok(
+                json!({"path":"/Projects/Studio","depth":2,"counts":{"repositories":1,"checkouts":2,"apps":4},"projects":sites}),
+            ),
+        );
+    }),
     ("workspace", |s| {
         traffic(s);
         s.select_node("studio");
@@ -139,6 +172,35 @@ fn traffic(s: &mut State) {
     s.update_snapshot(snapshot);
 }
 
+fn developer(s: &mut State) {
+    traffic(s);
+    s.usage.demo();
+    let mut next = s.snapshot.clone();
+    let projects = next["projects"].as_array_mut().unwrap();
+    projects.truncate(2);
+    for (site, name) in projects.iter_mut().zip(["Studio", "Studio API"]) {
+        site["repository_path"] = json!("/Projects/Studio");
+        site["checkout_path"] = json!("/Projects/Studio");
+        site["path"] = json!(format!("/Projects/Studio/apps/{name}"));
+        site["branch"] = json!("main");
+    }
+    for i in 0..2 {
+        let mut other = projects[i].clone();
+        other["id"] = json!(format!("{}-feature", projects[i]["id"].as_str().unwrap()));
+        other["path"] = json!(format!(
+            "/Projects/Studio-search/apps/{}",
+            projects[i]["name"].as_str().unwrap()
+        ));
+        other["checkout_path"] = json!("/Projects/Studio-search");
+        other["branch"] = json!("feature/search");
+        other["running"] = json!(false);
+        projects.push(other);
+    }
+    projects.push(json!({"id":"store","name":"PostgreSQL","runtime":"supabase","framework":"supabase","running":true,"path":"/Projects/Data","branch":"develop","repository_path":"/Projects/Data","checkout_path":"/Projects/Data"}));
+    s.update_snapshot(next);
+    s.select_node("api");
+}
+
 fn inspect(s: &mut State, index: usize) {
     traffic(s);
     let mut event = s.snapshot["events"][index].clone();
@@ -212,7 +274,7 @@ mod tests {
     }
     #[test]
     fn sidebar_scroll_moves_rows_without_moving_the_workspace() {
-        for count in [8, 80] {
+        for count in [16, 80] {
             let mut state = State::default();
             traffic(&mut state);
             let mut snapshot = state.snapshot.clone();
@@ -267,9 +329,107 @@ mod tests {
             }
             assert_eq!(origin, rt.find("flow-graph").unwrap());
             assert!((last - 192.).abs() < 1.);
-            click(&mut rt, "project-p4");
-            assert_eq!(rt.state.traffic.node(), Some("p4"));
+            click(&mut rt, "project-p8");
+            assert_eq!(rt.state.traffic.node(), Some("p8"));
         }
+    }
+
+    #[test]
+    fn project_tree_collapse_filter_and_reveal() {
+        let mut rt = mount("projects", 1280., 820.);
+        rt.update(|s, tx| {
+            tx.instant();
+            let mut snapshot = s.snapshot.clone();
+            snapshot["projects"] = json!([
+                {"id":"web", "name":"web", "branch":"main", "path":"/repo/web", "repository_path":"/repo", "checkout_path":"/repo", "running":true},
+                {"id":"api", "name":"api", "branch":"main", "path":"/repo/api", "repository_path":"/repo", "checkout_path":"/repo", "running":false}
+            ]);
+            s.update_snapshot(snapshot);
+        });
+        rt.frame(0.05);
+        assert!(rt.find("project-web").is_some());
+        click(&mut rt, "group-checkout:/repo");
+        assert!(rt.find("project-web").is_none());
+        rt.update(|s, tx| {
+            tx.instant();
+            s.reveal("web");
+        });
+        rt.frame(0.05);
+        assert!(rt.find("project-web").is_some());
+        click(&mut rt, "filter-running");
+        assert!(rt.find("project-web").is_some());
+        assert!(rt.find("project-api").is_none());
+        rt.update(|s, tx| {
+            tx.instant();
+            s.reveal("api");
+        });
+        rt.frame(0.05);
+        assert!(rt.find("project-api").is_some());
+    }
+
+    #[test]
+    fn focused_palette_opens_the_visible_keyboard_selection() {
+        let mut rt = mount("traffic", 1280., 820.);
+        click(&mut rt, "open-palette");
+        for key in [Key::Down, Key::Enter] {
+            rt.key(KeyEvent {
+                key,
+                mods: rune::Mods::NONE,
+            });
+            rt.frame(0.04);
+        }
+        assert_eq!(rt.state.page, Page::Traffic);
+        assert_eq!(rt.state.traffic.node(), Some("api"));
+    }
+
+    #[test]
+    fn editing_palette_query_returns_to_first_match_but_caret_motion_does_not() {
+        for (edit, expected) in [(Key::Text("studio".into()), "studio"), (Key::Left, "api")] {
+            let mut rt = mount("traffic", 1280., 820.);
+            click(&mut rt, "open-palette");
+            for key in [Key::Down, edit, Key::Enter] {
+                rt.key(KeyEvent {
+                    key,
+                    mods: rune::Mods::NONE,
+                });
+                rt.frame(0.04);
+            }
+            assert_eq!(rt.state.traffic.node(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn korean_command_keys_open_search_without_changing_regular_input() {
+        let mut rt = mount("traffic", 1240., 800.);
+        rt.update(|s, tx| {
+            let physical = Some(rune::PhysicalKeyCode::KeyK);
+            let mut key = KeyEvent {
+                key: Key::Text("ㅏ".into()),
+                mods: Default::default(),
+            };
+            tx.with_physical_key(physical, |tx| {
+                assert!(!on_key(s, &key, tx));
+                key.mods.cmd = true;
+                key.key = Key::Command('ㅏ');
+                assert!(on_key(s, &key, tx));
+            });
+        });
+        rt.frame(0.03);
+        assert!(rt.find("palette-input").is_some());
+        rt.update(|s, tx| {
+            let key = KeyEvent {
+                key: Key::Command('ㅏ'),
+                mods: rune::Mods {
+                    cmd: true,
+                    ..Default::default()
+                },
+            };
+            tx.with_physical_key(Some(rune::PhysicalKeyCode::KeyK), |tx| {
+                assert!(on_key(s, &key, tx));
+            });
+        });
+        rt.frame(0.03);
+        assert!(rt.find("palette-input").is_some());
     }
 
     #[test]
@@ -294,6 +454,28 @@ mod tests {
         click(&mut rt, "close-services");
         assert!(rt.find("flow-graph").is_some());
     }
+    #[test]
+    fn selected_detail_survives_rollover_but_not_clear_from_another_client() {
+        let mut rt = mount("request", 1280., 820.);
+        rt.update(|s, _| {
+            let mut next = s.snapshot.clone();
+            next["events"] = json!([{"id":120,"from":"Browser","to":"studio","status":200}]);
+            s.update_snapshot(next);
+        });
+        rt.frame(0.05);
+        assert!(rt.find("retained-detail").is_some());
+        assert!(rt.state.traffic.has_request());
+        rt.update(|s, _| {
+            let mut next = s.snapshot.clone();
+            next["history_epoch"] = json!(1);
+            next["events"][0]["id"] = json!(121);
+            s.update_snapshot(next);
+        });
+        rt.frame(0.05);
+        assert!(!rt.state.traffic.has_request());
+        assert!(rt.find("retained-detail").is_none());
+    }
+
     #[test]
     fn consecutive_requests_do_not_interrupt_the_previous_marker() {
         let mut rt = mount("traffic", 1240., 800.);
@@ -390,10 +572,10 @@ mod tests {
     }
 
     #[test]
-    fn removing_the_selected_folder_reveals_the_remaining_sites() {
+    fn removing_a_folder_keeps_remaining_sites_visible() {
         let mut rt = mount("projects", 1280., 820.);
-        click(&mut rt, "root-1");
-        assert!(rt.find("project-studio").is_none());
+        assert!(rt.find("folder-scopes").is_none());
+        assert!(rt.find("project-studio").is_some());
         rt.update(|s, tx| {
             tx.instant();
             let mut snapshot = s.snapshot.clone();
@@ -403,6 +585,18 @@ mod tests {
         rt.frame(0.05);
         assert!(rt.find("folder-scopes").is_none());
         assert!(rt.find("project-studio").is_some());
+    }
+
+    #[test]
+    fn clicking_a_route_twice_at_the_same_position_clears_its_filter() {
+        let mut rt = mount("traffic", 1280., 820.);
+        let (x, y) = rt.find("edge-studio-api").unwrap();
+        for selected in [true, false] {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.05);
+            assert_eq!(rt.state.traffic.has_selection(), selected);
+        }
     }
 
     #[test]
@@ -561,6 +755,63 @@ mod tests {
         assert!(rt.find("service-confirm-remove").is_some());
     }
     #[test]
+    fn runtime_selector_is_available_only_while_project_is_stopped() {
+        let mut rt = mount("idle", 1280., 960.);
+        rt.update(|s, _| {
+            let mut snapshot = s.snapshot.clone();
+            let site = snapshot["projects"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|p| p["id"] == "studio")
+                .unwrap();
+            site["runtime_options"] = json!(["process", "docker-php"]);
+            s.update_snapshot(snapshot);
+        });
+        rt.frame(0.1);
+        assert!(rt.find("site-runtime").is_some());
+        rt.update(|s, _| {
+            let mut snapshot = s.snapshot.clone();
+            let site = snapshot["projects"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|p| p["id"] == "studio")
+                .unwrap();
+            site["starting"] = json!(true);
+            s.update_snapshot(snapshot);
+        });
+        rt.frame(0.2);
+        assert!(rt.find("site-runtime").is_none());
+        assert!(rt.find("project-action").is_none());
+    }
+
+    #[test]
+    fn engine_controls_follow_connection_and_configuration_capabilities() {
+        let mut rt = mount("settings", 1280., 960.);
+        rt.update(|s, _| {
+            s.settings = crate::settings::Tab::Services;
+            s.services.receive("services/list", json!({
+                "docker":false, "instances":[], "engine":{
+                    "name":"Colima", "automatic":false, "can_start":true, "can_configure":true,
+                    "presets":[{"cpu":2,"memory":4}], "options":[{"id":"colima","name":"Colima"}]
+                }
+            }));
+        });
+        rt.frame(0.1);
+        assert!(rt.find("engine-select").is_some());
+        assert!(rt.find("engine-start").is_some());
+        assert!(rt.find("engine-start-2-4").is_some());
+        assert!(rt.find("engine-start-4-8").is_none());
+        assert!(rt.find("engine-start-8-16").is_none());
+        assert!(rt.find("engine-refresh").is_some());
+        rt.update(|s, _| s.services.receive("services/list", json!({"docker":true,"instances":[],"engine":{"name":"Colima","can_start":true,"can_configure":true,"options":[]}})));
+        rt.frame(0.2);
+        assert!(rt.find("engine-start").is_none());
+        assert!(rt.find("engine-start-2-4").is_none());
+    }
+
+    #[test]
     fn site_links_reveal_the_dependency_without_starting_either_checkout() {
         let mut rt = mount("idle", 1280., 960.);
         click(&mut rt, "dependency-api");
@@ -605,5 +856,302 @@ mod tests {
         rt.update(|s, _| s.projects.find("App 1999"));
         rt.frame(0.05);
         assert!(rt.find("project-1999").is_some());
+    }
+    #[test]
+    fn resource_interval_and_request_controls_remain_reachable() {
+        let mut rt = mount("traffic", 1280., 820.);
+        click(&mut rt, "open-usage");
+        assert_eq!(rt.state.page, Page::Usage);
+        click(&mut rt, "usage-range-2");
+        click(&mut rt, "close-usage");
+        click(&mut rt, "toggle-search");
+        assert!(rt.find("traffic-search").is_some());
+        click(&mut rt, "traffic-filter-4");
+        assert!(rt.find("request-95").is_some());
+        assert!(rt.find("request-100").is_none());
+        click(&mut rt, "history-maximize");
+        assert!(rt.find("flow-graph").is_none());
+        click(&mut rt, "history-maximize");
+        assert!(rt.find("flow-graph").is_some());
+        assert!(rt.find("request-95").is_some());
+    }
+
+    #[test]
+    fn client_and_one_site_share_the_center_without_empty_lanes() {
+        let mut rt = mount("single", 1250., 760.);
+        rt.update(|s, tx| {
+            tx.instant();
+            let mut snapshot = s.snapshot.clone();
+            snapshot["events"] =
+                json!([{"id":1,"from":"Browser","to":"studio","method":"GET","path":"/"}]);
+            s.update_snapshot(snapshot);
+        });
+        rt.frame(0.02);
+        let center = rt.find("flow-graph").unwrap().0;
+        let client = rt.find("node-Browser").unwrap().0;
+        let site = rt.find("node-studio").unwrap().0;
+        assert!((center - (client + site) / 2.).abs() < 1.);
+        assert!(client < site);
+        assert!(rt.find("lane-2").is_none() && rt.find("lane-3").is_none());
+        assert!(rt.find("flow-single-actions").is_none());
+    }
+
+    #[test]
+    fn traffic_updates_during_a_flight_do_not_restart_the_animation() {
+        let mut rt = mount("traffic", 1280., 820.);
+        let start = std::time::Instant::now();
+        let mut positions = vec![];
+        for id in 101..=112 {
+            rt.update(|s, tx| {
+                tx.instant();
+                s.traffic.frame_time = Some(start + Duration::from_secs_f64(tx.clock()));
+                let mut next = s.snapshot.clone();
+                let mut event = next["events"][0].clone();
+                event["id"] = json!(id);
+                next["events"].as_array_mut().unwrap().insert(0, event);
+                s.update_snapshot(next);
+            });
+            rt.frame(0.05);
+            positions.push(rt.find("flow-dot-101").unwrap().0);
+        }
+        assert!(
+            positions.windows(2).all(|pair| pair[1] > pair[0]),
+            "{positions:?}"
+        );
+        assert!(positions[11] - positions[0] > 60.);
+        rt.frame(0.2);
+        rt.update(|s, tx| {
+            tx.instant();
+            s.traffic.frame_time = Some(start + Duration::from_secs_f64(tx.clock()));
+            s.update_snapshot(s.snapshot.clone());
+        });
+        rt.frame(0.01);
+        assert!(rt.find("flow-dot-101").is_none());
+    }
+
+    #[test]
+    fn single_site_actions_are_centered_under_the_node() {
+        for (w, h) in [(820., 590.), (1440., 900.)] {
+            let rt = mount("single", w, h);
+            let (x, y) = rt.find("node-studio").unwrap();
+            let (ax, ay) = rt.find("flow-single-actions").unwrap();
+            assert!((ax - x).abs() < 1., "node {x}, actions {ax}");
+            assert!(ay - y > 44.);
+            assert!(rt.find("flow-zoom-out").unwrap().1 - ay >= CONTROL_HEIGHT);
+        }
+    }
+
+    #[test]
+    fn zoom_label_and_buttons_share_the_same_center_at_all_scales() {
+        for w in [820., 1430.] {
+            let mut rt = mount("traffic", w, 740.);
+            let mut left = None;
+            for key in ["flow-actual", "flow-zoom-out", "flow-zoom-in", "flow-fit"] {
+                click(&mut rt, key);
+                let (x, center) = rt.find("flow-zoom-percent").unwrap();
+                let (minus, y) = rt.find("flow-zoom-out").unwrap();
+                let (plus, z) = rt.find("flow-zoom-in").unwrap();
+                assert!(
+                    (center - y).abs() < 1. && (center - z).abs() < 1.,
+                    "button {y} and label {center}"
+                );
+                assert!((x - (minus + plus) / 2.).abs() < 1.);
+                assert_eq!(*left.get_or_insert(plus), plus);
+            }
+        }
+    }
+
+    #[test]
+    fn switching_workspaces_keeps_selection_and_request_filters() {
+        let mut rt = mount("traffic", 1250., 800.);
+        click(&mut rt, "project-api");
+        click(&mut rt, "traffic-filter-4");
+        click(&mut rt, "view-requests");
+        assert!(rt.find("flow-graph").is_none());
+        assert!(rt.find("request-95").is_some());
+        click(&mut rt, "view-logs");
+        assert_eq!(rt.state.projects.log_id(), Some("api"));
+        assert!(rt.find("log-text").is_some());
+        click(&mut rt, "view-traffic");
+        assert_eq!(rt.state.traffic.node(), Some("api"));
+        assert!(rt.find("flow-graph").is_some());
+        assert!(rt.find("request-100").is_none());
+        assert!(rt.find("request-95").is_some());
+    }
+
+    #[test]
+    fn favorites_and_live_filters_keep_the_project_tree() {
+        let mut rt = mount("developer", 1280., 820.);
+        click(&mut rt, "favorite-api");
+        click(&mut rt, "filter-favorites");
+        assert!(rt.find("project-api").is_some());
+        assert!(rt.find("project-studio").is_none());
+        assert!(rt.find("group-repo:/Projects/Studio").is_some());
+        click(&mut rt, "filter-running");
+        assert!(rt.find("project-studio").is_some());
+        assert!(rt.find("project-studio-feature").is_none());
+        click(&mut rt, "filter-all");
+        assert!(rt.find("project-studio-feature").is_some());
+    }
+
+    #[test]
+    fn pausing_freezes_only_the_display_until_the_next_snapshot() {
+        let mut rt = mount("traffic", 1280., 820.);
+        click(&mut rt, "toggle-feed");
+        for expected in [100, 125] {
+            rt.update(|s, _| {
+                let mut next = s.snapshot.clone();
+                next["events"][0]["id"] = json!(125);
+                s.update_snapshot(next);
+            });
+            rt.frame(0.02);
+            assert_eq!(rt.state.snapshot["events"][0]["id"], expected);
+            assert!(rt.find("flow-125").is_none());
+            if expected == 100 {
+                click(&mut rt, "toggle-feed");
+            }
+        }
+    }
+
+    #[test]
+    fn a_paused_tcp_connection_retains_its_endpoints_when_evicted() {
+        let mut rt = mount("traffic", 1280., 820.);
+        click(&mut rt, "toggle-feed");
+        let mut next = rt.state.snapshot.clone();
+        next["events"] = json!([]);
+        rt.update(|s, _| s.update_snapshot(next.clone()));
+        rt.frame(0.01);
+        click(&mut rt, "request-99");
+        rt.update(|s, _| s.update_snapshot(next));
+        rt.frame(0.02);
+        assert!(rt.find("inspect-99-Overview").is_some());
+        assert!(rt.find("retained-detail").is_some());
+        assert!(rt.find("copy-curl").is_none());
+        assert!(rt.state.traffic.requested().is_none());
+    }
+
+    #[test]
+    fn a_new_request_arriving_during_a_click_does_not_replace_the_target() {
+        let mut rt = mount("traffic", 1280., 820.);
+        let (x, y) = rt.find("request-100").unwrap();
+        rt.pointer_down(x, y);
+        rt.frame(0.01);
+        let mut next = rt.state.snapshot.clone();
+        let mut row = next["events"][0].clone();
+        row["id"] = json!(101);
+        next["events"].as_array_mut().unwrap().insert(0, row);
+        rt.update(|s, tx| {
+            tx.instant();
+            s.update_snapshot(next.clone());
+        });
+        rt.frame(0.05);
+        rt.pointer_up(x, y);
+        rt.frame(0.01);
+        assert_eq!(rt.state.traffic.requested(), Some(100));
+        rt.update(|s, tx| {
+            tx.instant();
+            s.update_snapshot(next);
+        });
+        rt.frame(0.05);
+        assert!(rt.find("request-101").unwrap().1 < rt.find("request-100").unwrap().1);
+    }
+
+    #[test]
+    fn focusing_request_search_does_not_hide_older_matching_records() {
+        let mut rt = mount("traffic", 1280., 820.);
+        rt.update(|s, tx| {
+            s.layout.row_count = 3;
+            s.traffic.expand(true);
+            s.search_requests();
+            s.finish_action(tx);
+        });
+        rt.frame(0.03);
+        rt.key(KeyEvent {
+            key: Key::Text("v1".into()),
+            mods: rune::Mods::NONE,
+        });
+        rt.frame(0.01);
+        click(&mut rt, "load-older");
+        assert!(rt.find("request-94").is_some());
+        click(&mut rt, "traffic-search");
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: rune::Mods::NONE,
+        });
+        rt.frame(0.04);
+        assert!(rt.find("request-94").is_some());
+        for key in [Key::Right, Key::Text("/".into())] {
+            rt.key(KeyEvent {
+                key,
+                mods: rune::Mods::NONE,
+            });
+            rt.frame(0.03);
+        }
+        assert!(rt.find("request-100").is_some());
+        assert!(rt.find("request-94").is_none());
+    }
+
+    #[test]
+    fn arrow_keys_reach_older_requests_past_the_initial_window() {
+        let mut rt = mount("traffic", 1280., 820.);
+        click(&mut rt, "request-100");
+        for id in (67..=100).rev() {
+            rt.update(|s, tx| {
+                assert_eq!(tx.focused(), Some(format!("request-{id}").as_str()));
+                let key = if id == 67 { Key::Enter } else { Key::Down };
+                assert!(on_key(
+                    s,
+                    &KeyEvent {
+                        key,
+                        mods: rune::Mods::NONE
+                    },
+                    tx
+                ));
+            });
+            rt.frame(0.05);
+        }
+        assert_eq!(rt.state.traffic.requested(), Some(67));
+        assert!(rt.scroll_offset_f64("request-list").unwrap().1 > 0.);
+    }
+
+    #[test]
+    fn large_request_lists_mount_only_the_visible_window_and_keep_the_latest_first() {
+        let mut rt = mount("traffic", 1280., 820.);
+        rt.update(|s,tx|{
+            tx.instant();
+            s.layout.row_count = 300;
+            s.layout.motion=false;
+            let events = (1..=300).rev().map(|id|json!({"id":id,"from":"Browser","to":"studio","method":"GET","path":format!("/items/{id}"),"status":200,"complete":true})).collect::<Vec<_>>();
+            let mut next=s.snapshot.clone();
+            next["events"]=json!(events);
+            s.update_snapshot(next);
+        });
+        rt.frame(0.02);
+        assert!(rt.find("request-300").unwrap().1 < rt.find("request-299").unwrap().1);
+        assert!(rt.find("request-1").is_none());
+        let (x, y) = rt.find("request-299").unwrap();
+        rt.wheel_event(
+            rune::WheelEvent::new(0., -440.)
+                .at(x, y)
+                .precise(true)
+                .notch(false),
+        );
+        rt.frame(0.05);
+        assert!(rt.scroll_offset_f64("request-list").unwrap().1 > 0.);
+        click(&mut rt, "request-288");
+        assert_eq!(rt.state.traffic.requested(), Some(288));
+        let position = rt.scroll_offset_f64("request-list").unwrap();
+        rt.update(|s, tx| {
+            tx.instant();
+            let mut next = s.snapshot.clone();
+            let events = next["events"].as_array_mut().unwrap();
+            events.rotate_right(1);
+            events[0]["id"] = json!(301);
+            s.update_snapshot(next);
+        });
+        rt.frame(0.05);
+        assert_eq!(rt.state.traffic.requested(), Some(288));
+        assert_eq!(rt.scroll_offset_f64("request-list").unwrap(), position);
+        assert!(rt.find("request-288").is_some());
     }
 }

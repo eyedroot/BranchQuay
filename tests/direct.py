@@ -55,8 +55,9 @@ services:
     pull_policy: never
     command: ["sh", "-c", "echo hello > /tmp/index.html && httpd -f -p 8080 -h /tmp"]
     ports: ["127.0.0.1:{web_port}:8080"]
-    networks: [isolated]
+    networks: [isolated, frontend]
 networks:
+  frontend:
   isolated:
     internal: true
 """)
@@ -130,6 +131,13 @@ networks:
         stack = f"branchquay-{project['id']}-{process.pid}"
         cli("trust", project["id"])
         cli("start", project["id"])
+        proxy = http.client.HTTPConnection("127.0.0.1", port + 1, timeout=5)
+        try:
+            proxy.request("GET", "/", headers={"Host": project["domain"]})
+            response = proxy.getresponse()
+            assert response.status == 200 and response.read().strip() == b"hello"
+        finally:
+            proxy.close()
         state = wait_until(
             lambda: (
                 s

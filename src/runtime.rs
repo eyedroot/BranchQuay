@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::Project;
+use crate::{containers::Launch, engine::Engine, Project};
 
 struct Running {
+    engine: Engine,
     child: Option<Child>,
     runtime: String,
     path: PathBuf,
@@ -21,11 +22,13 @@ struct Running {
     port: u16,
     log: PathBuf,
     owned: bool,
+    exited: bool,
     _directory: tempfile::TempDir,
 }
 
 #[derive(Default)]
 pub struct Manager {
+    startup_log: String,
     running: HashMap<String, Running>,
 }
 
@@ -33,8 +36,10 @@ fn free_port() -> Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }
 
-fn command_in(path: &Path, program: &str, args: &[&str]) -> Result<()> {
-    let output = Command::new(program)
+fn command_in(engine: &Engine, path: &Path, program: &str, args: &[&str]) -> Result<()> {
+    let mut command = Command::new(program);
+    engine.configure(&mut command);
+    let output = command
         .current_dir(path)
         .args(args)
         .output()
@@ -45,36 +50,111 @@ fn command_in(path: &Path, program: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn compose_port(config: &serde_json::Value) -> Result<u16> {
+#[derive(Debug)]
+struct Mapping {
+    service: String,
+    target: u16,
+    published: Option<u16>,
+}
+
+fn compose_port(config: &serde_json::Value, requested: u16) -> Result<Mapping> {
+    let number = |v: &serde_json::Value| {
+        v.as_str()
+            .and_then(|s| s.parse::<u16>().ok())
+            .or_else(|| v.as_u64().and_then(|n| u16::try_from(n).ok()))
+            .filter(|n| *n != 0)
+    };
     let mut ports = vec![];
-    for service in config["services"]
+    for (name, service) in config["services"]
         .as_object()
         .context("No Compose services")?
-        .values()
     {
         for port in service["ports"].as_array().into_iter().flatten() {
             if port["protocol"] == "udp" {
                 continue;
             }
-            let value = &port["published"];
-            if let Some(n) = value
-                .as_str()
-                .and_then(|s| s.parse::<u16>().ok())
-                .or_else(|| value.as_u64().and_then(|n| u16::try_from(n).ok()))
-                .filter(|n| *n != 0)
-            {
-                ports.push(n);
+            let published = number(&port["published"]);
+            if requested != 0 && published != Some(requested) {
+                continue;
             }
+            let Some(target) = number(&port["target"]) else {
+                continue;
+            };
+            ports.push(Mapping {
+                service: name.clone(),
+                target,
+                published,
+            });
         }
     }
-    match ports.as_slice() {
-        [n] => Ok(*n),
-        _ => bail!("Set the published HTTP port in branchquay.toml"),
+    anyhow::ensure!(
+        ports.len() == 1,
+        "Set a single published HTTP port in branchquay.toml matching the Compose web service"
+    );
+    let mapping = ports.pop().unwrap();
+    if let Some(nets) = config["services"][&mapping.service]["networks"].as_object() {
+        if !nets.is_empty()
+            && nets
+                .keys()
+                .all(|net| config["networks"][net]["internal"] == true)
+        {
+            bail!("{} only uses internal networks. Connect the web service to a network with host access and publish its port on 127.0.0.1.",mapping.service);
+        }
     }
+    Ok(mapping)
 }
 
-fn supabase_port(path: &Path) -> Option<u16> {
-    let output = Command::new("supabase")
+fn start_compose(p: &Project, resource: &str, launch: &Launch, log: &Path) -> Result<u16> {
+    let compose = || {
+        let mut cmd = launch.engine.command();
+        cmd.current_dir(&p.path).args(["compose", "-p", resource]);
+        cmd
+    };
+    let config = compose().args(["config", "--format", "json"]).output()?;
+    anyhow::ensure!(config.status.success(),"Could not read Compose configuration. Check the project files and Docker Compose installation.");
+    let mapping = compose_port(&serde_json::from_slice(&config.stdout)?, p.port)?;
+    if let Some(port) = mapping.published {
+        TcpListener::bind(("127.0.0.1", port))
+            .with_context(|| format!("Compose HTTP port {port} already in use"))?;
+    }
+    let start = || -> Result<u16> {
+        launch.execute(
+            compose().args(["up", "-d", "--wait", "--wait-timeout", "60"]),
+            log,
+            "Compose up",
+        )?;
+        let binding = compose()
+            .args(["port", &mapping.service, &mapping.target.to_string()])
+            .output()?;
+        let text = String::from_utf8_lossy(&binding.stdout);
+        let address = text
+            .lines()
+            .filter_map(|s| s.parse::<std::net::SocketAddr>().ok())
+            .find(|a| {
+                (a.ip().is_loopback() || a.ip().is_unspecified())
+                    && a.is_ipv4()
+                    && mapping.published.is_none_or(|n| a.port() == n)
+            });
+        anyhow::ensure!(
+            binding.status.success() && address.is_some(),
+            "{} has no HTTP port on 127.0.0.1. Check Compose port and network settings.",
+            mapping.service
+        );
+        Ok(address.unwrap().port())
+    };
+    start().inspect_err(|_| {
+        let _ = compose()
+            .arg("stop")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    })
+}
+
+fn supabase_port(engine: &Engine, path: &Path) -> Option<u16> {
+    let mut cmd = Command::new("supabase");
+    engine.configure(&mut cmd);
+    let output = cmd
         .current_dir(path)
         .args(["status", "-o", "json"])
         .output()
@@ -194,9 +274,9 @@ pub(crate) fn container_log(mut command: Command, password: Option<&str>) -> Res
     ))
 }
 fn log_command(running: &Running) -> Option<Command> {
-    let mut command = Command::new("docker");
+    let mut command = running.engine.command();
     match running.runtime.as_str() {
-        "docker" => {
+        "docker" | "docker-php" | "docker-php-mix" => {
             command.args(["logs", "--tail", "200", &running.resource]);
         }
         "compose" => {
@@ -238,11 +318,11 @@ fn resource_name(id: &str) -> Result<String> {
 }
 
 impl Manager {
-    pub fn start(&mut self, p: &Project) -> Result<u16> {
+    pub fn start(&mut self, p: &Project, launch: &Launch) -> Result<u16> {
         if let Some(port) = self.port(&p.id) {
             return Ok(port);
         }
-        let resource = format!(
+        let mut resource = format!(
             "{}-{}",
             resource_name(&p.id)?.to_ascii_lowercase(),
             std::process::id()
@@ -265,6 +345,7 @@ impl Manager {
                     .split_first()
                     .context("process command is empty")?;
                 let mut command = Command::new(program);
+                crate::node::configure(p, &mut command, launch.ca)?;
                 command
                     .current_dir(&p.path)
                     .args(
@@ -291,41 +372,29 @@ impl Manager {
                 );
                 port
             }
-            "docker" => {
+            "docker" | "docker-php" | "docker-php-mix" => {
                 if p.port == 0 {
-                    bail!("Docker container port must be specified");
+                    bail!("Set the container HTTP port in branchquay.toml or expose a single TCP port");
                 }
                 let port = free_port()?;
-                command_in(&p.path, "docker", &["build", "-t", &resource, "."])?;
-                let mapping = format!("127.0.0.1:{port}:{}", p.port);
-                command_in(
-                    &p.path,
-                    "docker",
-                    &["run", "-d", "--name", &resource, "-p", &mapping, &resource],
-                )?;
+                resource = launch
+                    .container(p, &resource, &log, port)
+                    .inspect_err(|_| self.startup_log = read_tail(&log))?;
                 port
             }
-            "compose" => {
-                let port = if p.port != 0 {
-                    p.port
-                } else {
-                    let config = Command::new("docker")
-                        .current_dir(&p.path)
-                        .args(["compose", "-p", &resource, "config", "--format", "json"])
-                        .output()?;
-                    anyhow::ensure!(config.status.success(), "Invalid Compose configuration");
-                    compose_port(&serde_json::from_slice(&config.stdout)?)?
-                };
-                command_in(&p.path, "docker", &["compose", "-p", &resource, "up", "-d"])?;
-                port
-            }
+            "compose" => start_compose(p, &resource, launch, &log)
+                .inspect_err(|_| self.startup_log = read_tail(&log))?,
             "supabase" => {
-                if let Some(port) = supabase_port(&p.path) {
+                if let Some(port) = supabase_port(launch.engine, &p.path) {
                     owned = false;
                     port
                 } else {
-                    command_in(&p.path, "supabase", &["start"])?;
-                    supabase_port(&p.path).unwrap_or(if p.port == 0 { 54321 } else { p.port })
+                    command_in(launch.engine, &p.path, "supabase", &["start"])?;
+                    supabase_port(launch.engine, &p.path).unwrap_or(if p.port == 0 {
+                        54321
+                    } else {
+                        p.port
+                    })
                 }
             }
 
@@ -345,6 +414,7 @@ impl Manager {
         self.running.insert(
             p.id.clone(),
             Running {
+                engine: launch.engine.clone(),
                 child,
                 runtime: p.runtime.clone(),
                 path: p.path.clone(),
@@ -352,17 +422,142 @@ impl Manager {
                 port,
                 log,
                 owned,
+                exited: false,
                 _directory: directory,
             },
         );
         Ok(port)
     }
 
+    pub fn detach(&mut self, id: &str) -> Option<Manager> {
+        let mut pending = Manager::default();
+        pending.running.insert(id.into(), self.running.remove(id)?);
+        Some(pending)
+    }
+
+    pub fn adopt(&mut self, other: &mut Manager) {
+        self.running.extend(other.running.drain());
+    }
+    pub fn wait_ready(
+        &mut self,
+        p: &Project,
+        closing: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        if p.worker_of.is_some() || matches!(p.runtime.as_str(), "external" | "supabase") {
+            return Ok(());
+        }
+        let running = self.running.get_mut(&p.id).context("Missing runtime")?;
+        let until = Instant::now() + Duration::from_secs(30);
+        let mut next_check = Instant::now();
+        let mut healthy = false;
+        loop {
+            if closing.load(std::sync::atomic::Ordering::Relaxed) {
+                bail!("Startup cancelled")
+            }
+            if let Some(child) = &mut running.child {
+                if let Some(status) = child.try_wait()? {
+                    let log = read_tail(&running.log);
+                    let reason =
+                        if log.contains("EADDRINUSE") || log.contains("Address already in use") {
+                            "A configured port is already in use"
+                        } else if log.contains("Cannot find module")
+                            || log.contains("command not found")
+                        {
+                            "Install project dependencies and check the launch command"
+                        } else {
+                            "The process exited before listening"
+                        };
+                    bail!("{}: {} ({status}). Check the project log.", p.name, reason);
+                }
+            }
+            if matches!(
+                p.runtime.as_str(),
+                "docker" | "docker-php" | "docker-php-mix"
+            ) && Instant::now() >= next_check
+            {
+                let state = running
+                    .engine
+                    .command()
+                    .args([
+                        "inspect",
+                        "-f",
+                        "{{.State.Running}} {{if .State.Health}}{{.State.Health.Status}}{{end}}",
+                        &running.resource,
+                    ])
+                    .output()?;
+                let info = String::from_utf8_lossy(&state.stdout);
+                if !state.status.success() || !info.starts_with("true") {
+                    bail!(
+                        "{} exited before opening its HTTP port. Check the container log.",
+                        p.name
+                    )
+                }
+                healthy = !info.contains("starting") && !info.contains("unhealthy");
+                if healthy && matches!(p.runtime.as_str(), "docker-php" | "docker-php-mix") {
+                    healthy = running
+                        .engine
+                        .command()
+                        .args([
+                            "exec",
+                            &running.resource,
+                            "php",
+                            "-r",
+                            &format!("exit(@fsockopen('127.0.0.1',{}) ? 0 : 1);", p.port),
+                        ])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()?
+                        .success();
+                }
+                next_check = Instant::now() + Duration::from_millis(500);
+            }
+            if (healthy
+                || !matches!(
+                    p.runtime.as_str(),
+                    "docker" | "docker-php" | "docker-php-mix"
+                ))
+                && std::net::TcpStream::connect_timeout(
+                    &std::net::SocketAddr::from(([127, 0, 0, 1], running.port)),
+                    Duration::from_millis(200),
+                )
+                .is_ok()
+            {
+                return Ok(());
+            }
+            if Instant::now() >= until {
+                bail!("{} did not open port {} within 30 seconds. Check the listening address and project log.",p.name,running.port)
+            }
+            std::thread::sleep(Duration::from_millis(75));
+        }
+    }
+    pub fn mark_exited(&mut self, id: &str, resource: &str) -> bool {
+        if let Some(running) = self.running.get_mut(id) {
+            if running.resource == resource && !running.exited {
+                running.exited = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn clear_exited(&mut self, id: &str) -> Result<()> {
+        if self.running.get(id).is_some_and(|r| r.exited) {
+            self.stop(id)?;
+        }
+        Ok(())
+    }
+
     pub fn scopes(&self) -> crate::monitor::Scopes {
         let mut scopes: Vec<_> = self
             .running
             .iter()
-            .filter(|(_, r)| matches!(r.runtime.as_str(), "docker" | "compose" | "supabase"))
+            .filter(|(_, r)| {
+                !r.exited
+                    && matches!(
+                        r.runtime.as_str(),
+                        "docker" | "docker-php" | "docker-php-mix" | "compose" | "supabase"
+                    )
+            })
             .map(|(id, r)| (id.clone(), r.runtime.clone(), r.resource.clone()))
             .collect();
         scopes.sort_unstable();
@@ -371,6 +566,9 @@ impl Manager {
 
     pub fn port(&mut self, id: &str) -> Option<u16> {
         let running = self.running.get_mut(id)?;
+        if running.exited {
+            return None;
+        }
         if let Some(child) = &mut running.child {
             if child.try_wait().ok().flatten().is_some() {
                 return None;
@@ -410,8 +608,14 @@ impl Manager {
                 }
                 Ok(())
             }
-            "docker" => command_in(&running.path, "docker", &["rm", "-f", &running.resource]),
+            "docker" | "docker-php" | "docker-php-mix" => command_in(
+                &running.engine,
+                &running.path,
+                "docker",
+                &["rm", "-f", &running.resource],
+            ),
             "compose" => command_in(
+                &running.engine,
                 &running.path,
                 "docker",
                 &["compose", "-p", &running.resource, "stop"],
@@ -426,7 +630,7 @@ impl Manager {
                     shared.path = running.path.clone();
                     Ok(())
                 } else {
-                    command_in(&running.path, "supabase", &["stop"])
+                    command_in(&running.engine, &running.path, "supabase", &["stop"])
                 }
             }
             _ => Ok(()),
@@ -439,7 +643,7 @@ impl Manager {
 
     pub fn logs(&self, id: &str) -> String {
         let Some(running) = self.running.get(id) else {
-            return String::new();
+            return self.startup_log.clone();
         };
         match log_command(running) {
             Some(command) => container_log(command, None).unwrap_or_default(),
@@ -460,6 +664,21 @@ impl Drop for Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compose_requires_reachable_ports_even_when_declared() {
+        let mut config = serde_json::json!({"services":{"web":{"ports":[{"target":8080,"published":"52100"}],"networks":{"private":{}}}},"networks":{"private":{"internal":true}}});
+        assert!(compose_port(&config, 52100)
+            .unwrap_err()
+            .to_string()
+            .contains("internal networks"));
+        config["services"]["web"]["networks"]["public"] = serde_json::json!({});
+        assert_eq!(compose_port(&config, 0).unwrap().published, Some(52100));
+        assert!(compose_port(&config, 5000).is_err());
+        config["services"]["web"]["ports"][0]["published"] = serde_json::Value::Null;
+        let auto = compose_port(&config, 0).unwrap();
+        assert_eq!(auto.published, None);
+        assert_eq!(auto.target, 8080);
+    }
     #[test]
     fn docker_log_output_is_bounded_and_redacted() {
         let input = format!(
@@ -489,6 +708,7 @@ mod tests {
     fn container_logs_target_the_running_resource_and_compose_directory() {
         let dir = tempfile::tempdir().unwrap();
         let running = Running {
+            engine: Engine::default(),
             child: None,
             runtime: "compose".into(),
             path: dir.path().into(),
@@ -496,6 +716,7 @@ mod tests {
             port: 1,
             log: dir.path().join("log"),
             owned: true,
+            exited: false,
             _directory: tempfile::tempdir().unwrap(),
         };
         let cmd = log_command(&running).unwrap();
@@ -551,7 +772,17 @@ mod tests {
             ..Default::default()
         };
         let mut manager = Manager::default();
-        let port = manager.start(&project).unwrap();
+        let port = manager
+            .start(
+                &project,
+                &Launch {
+                    engine: &Engine::default(),
+                    closing: &std::sync::atomic::AtomicBool::new(false),
+                    url: "",
+                    ca: None,
+                },
+            )
+            .unwrap();
         assert_ne!(port, 0);
         for _ in 0..50 {
             if manager.logs("test").contains(&port.to_string()) {

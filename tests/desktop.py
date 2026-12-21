@@ -53,7 +53,9 @@ def check_ports(first=PORT):
 def start_managed_process(folder, request):
     folder.mkdir()
     (folder / "worker.py").write_text(
-        """import signal
+        """import os
+import signal
+import socket
 import time
 from pathlib import Path
 
@@ -63,6 +65,9 @@ def finish(*_):
     raise SystemExit
 
 signal.signal(signal.SIGTERM, finish)
+listener = socket.socket()
+listener.bind(("127.0.0.1", int(os.environ["PORT"])))
+listener.listen()
 Path("started").touch()
 time.sleep(60)
 """

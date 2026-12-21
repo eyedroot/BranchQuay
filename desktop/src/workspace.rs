@@ -1,7 +1,7 @@
 use crate::{
     Page, State, design::*, environment, jump, projects, services, settings, traffic, usage,
 };
-use rune::{Color, Drag, El, Phase, Tx, col, el, row, spacer};
+use rune::{Color, Drag, El, Phase, Tx, col, el, spacer};
 
 fn item(
     key: &'static str,
@@ -15,14 +15,13 @@ fn item(
     if icon_only {
         return tool(key, glyph, &format!("{title}  {hint}"), p, action);
     }
-    row()
+    control_row()
         .key(key)
         .role("button")
         .label(title)
         .help(format!("{title}  {hint}"))
         .focusable(true)
         .h(31.)
-        .center_y()
         .gap(6.)
         .px(7.)
         .hover(p.hover)
@@ -42,7 +41,7 @@ fn item(
         )
 }
 
-fn toolbar(s: &State, p: Palette, w: f32) -> El {
+fn status(s: &State, p: Palette, w: f32) -> El {
     let mut count = 0;
     let mut running = 0;
     for site in projects::sites(s)
@@ -59,26 +58,17 @@ fn toolbar(s: &State, p: Palette, w: f32) -> El {
         crate::Language::Japanese => format!("{count} サイト中 {running} 件起動中"),
         _ => format!("{running} of {count} sites running"),
     };
-    let mut bar = row()
-        .key("toolbar")
-        .window_drag()
+    let mut bar = control_row()
+        .key("workspace-status")
         .w_full()
-        .h(48.)
-        .px(10.)
-        .center_y()
-        .gap(5.)
-        .fill(p.card)
-        .child(tool(
-            "toggle-sidebar",
-            "sidebar",
-            s.tr("Toggle sidebar", "사이드바 전환", "サイドバー切替"),
-            p,
-            State::toggle_sidebar,
-        ));
-    if w > 530. {
-        bar = bar.child(label(summary, 12.5, p.ink).min_w(0.));
+        .h(30.)
+        .px(11.)
+        .gap(12.)
+        .fill(p.bg);
+    if w >= 820. && s.layout.font_size <= 16 {
+        bar = bar.child(label(summary, 11., p.muted));
     }
-    if w > 886. {
+    if w > 985. {
         let (title, color) = match s.services.data()["docker"].as_bool() {
             Some(true) => (
                 s.tr("Docker connected", "Docker 연결됨", "Docker 接続済み"),
@@ -109,37 +99,159 @@ fn toolbar(s: &State, p: Palette, w: f32) -> El {
             _ => title,
         };
         bar = bar.child(
-            row()
-                .center_y()
+            control_row()
                 .gap(5.)
                 .px(4.)
                 .help(hint)
                 .child(el().size(6., 6.).radius(3.).fill(color))
-                .child(label(title, 12., p.muted)),
+                .child(
+                    label(
+                        s.services.data()["engine"]["name"]
+                            .as_str()
+                            .unwrap_or(title),
+                        12.,
+                        p.muted,
+                    )
+                    .max_w(146.),
+                ),
         );
     }
+    if s.page == Page::Traffic {
+        let (hint, glyph, caption) = if s.traffic.frozen {
+            (
+                s.tr("Show new requests", "새 요청 표시 재개", "新着表示を再開"),
+                "play",
+                s.tr("Paused", "일시정지", "一時停止"),
+            )
+        } else {
+            (
+                s.tr(
+                    "Pause display only",
+                    "새 요청 표시 일시정지",
+                    "新着の表示を一時停止",
+                ),
+                "pause",
+                s.tr("Live", "실시간", "ライブ"),
+            )
+        };
+        let tint = if s.traffic.frozen { p.orange } else { p.green };
+        bar = bar.child(
+            control_row()
+                .key("toggle-feed")
+                .role("button")
+                .focusable(true)
+                .h(26.)
+                .gap(4.)
+                .px(5.)
+                .help(hint)
+                .label(hint)
+                .hover(p.hover)
+                .radius(5.)
+                .child(icon(glyph, 13., tint))
+                .child(bold(caption, 11., tint))
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.toggle_feed();
+                    s.finish_action(tx);
+                }),
+        );
+        let mut requests = 0;
+        let mut errors = 0;
+        for event in s.snapshot["events"].as_array().into_iter().flatten() {
+            if event["kind"] != "tcp" {
+                requests += 1;
+                errors += usize::from(event["status"].as_u64().is_some_and(|v| v >= 400));
+            }
+        }
+        bar = bar.child(label(format!("HTTP {requests}"), 11., p.muted));
+        if errors > 0 {
+            bar = bar.child(label(
+                format!("{} {errors}", s.tr("Failed", "실패", "失敗")),
+                11.,
+                p.red,
+            ));
+        }
+    }
     bar = bar.child(spacer());
-    if s.busy && w > 871. {
+    if s.busy && w > 860. {
         bar = bar.child(label(s.tr("Working…", "처리 중…", "処理中…"), 11., p.muted));
     }
-    if s.copied_until.is_some() && w > 740. {
+    if s.copied_until.is_some() {
         bar = bar.child(label(
             s.tr("Copied", "복사됨", "コピーしました"),
             11.,
             p.green,
         ));
     }
-    if w > 585. {
-        bar = bar.child(usage::header(s, p, w < 940.));
-    } else {
-        bar = bar.child(tool(
-            "open-usage",
-            "traffic",
-            s.tr("CPU and memory", "CPU와 메모리", "CPU とメモリ"),
-            p,
-            |s| s.navigate(Page::Usage),
-        ));
+    if s.page == Page::Traffic {
+        let title = s.tr(
+            "Export filtered history",
+            "필터링한 기록 내보내기",
+            "絞り込んだ履歴を書き出す",
+        );
+        bar = bar.child(
+            control_row()
+                .key("export-traffic")
+                .role("button")
+                .focusable(true)
+                .label(title)
+                .help(title)
+                .size(26., 26.)
+                .center()
+                .radius(5.)
+                .hover(p.hover)
+                .child(icon("export", 15., p.muted))
+                .on_press(traffic::export::choose),
+        );
     }
+    bar.child(usage::header(s, p, w < 720.))
+}
+
+fn toolbar(s: &State, p: Palette, w: f32) -> El {
+    let mut modes = control_row()
+        .key("workspace-modes")
+        .padding(2.)
+        .gap(1.)
+        .radius(8.)
+        .fill(p.sidebar);
+    for (key, title, active, action) in [
+        (
+            "view-traffic",
+            s.tr("Traffic", "트래픽", "フロー"),
+            s.page != Page::Logs && !s.traffic.expanded,
+            State::show_traffic as fn(&mut State),
+        ),
+        (
+            "view-requests",
+            s.tr("Requests", "요청", "リクエスト"),
+            s.page != Page::Logs && s.traffic.expanded,
+            State::show_requests,
+        ),
+        (
+            "view-logs",
+            s.tr("Logs", "로그", "ログ"),
+            s.page == Page::Logs,
+            State::show_logs,
+        ),
+    ] {
+        modes = modes.child(choice(key, title, active, p, action));
+    }
+    let bar = control_row()
+        .key("toolbar")
+        .window_drag()
+        .w_full()
+        .h(48.)
+        .px(10.)
+        .gap(7.)
+        .fill(p.card)
+        .child(tool(
+            "toggle-sidebar",
+            "sidebar",
+            s.tr("Toggle sidebar", "사이드바 전환", "サイドバー切替"),
+            p,
+            State::toggle_sidebar,
+        ))
+        .child(modes)
+        .child(spacer());
     let minutes = s.snapshot["idle_minutes"].as_u64().unwrap_or(20);
     let idle = if minutes == 0 {
         s.tr("Always on", "계속 켜 두기", "常時起動").to_string()
@@ -150,7 +262,7 @@ fn toolbar(s: &State, p: Palette, w: f32) -> El {
             s.tr(" min", "분", "分")
         )
     };
-    let mut auto = row()
+    let mut auto = control_row()
         .key("open-idle")
         .role("button")
         .label(idle.clone())
@@ -159,7 +271,6 @@ fn toolbar(s: &State, p: Palette, w: f32) -> El {
         .h(30.)
         .px(5.)
         .gap(4.)
-        .center_y()
         .radius(6.)
         .hover(p.hover)
         .on_press(|s: &mut State, tx: &mut Tx| {
@@ -167,7 +278,7 @@ fn toolbar(s: &State, p: Palette, w: f32) -> El {
             s.settings = settings::Tab::Runtime;
             s.finish_action(tx);
         });
-    if w > 697. {
+    if w > 780. && s.layout.font_size <= 16 {
         auto = auto.child(bold(idle, 12., p.ink));
     } else {
         auto = auto.child(icon("timer", 16., p.ink));
@@ -176,18 +287,18 @@ fn toolbar(s: &State, p: Palette, w: f32) -> El {
         .child(item(
             "open-palette",
             "search",
-            s.tr("Go to site", "사이트 이동", "サイト移動"),
+            s.tr("Quick search", "빠른 검색", "クイック検索"),
             &s.layout.shortcuts[0],
-            w < 805.,
+            w < 790. || s.layout.font_size > 16,
             p,
-            |s| s.toggle(Page::Jump),
+            State::open_palette,
         ))
         .child(item(
             "nav-settings",
             "settings",
             s.tr("Settings", "설정", "設定"),
             &s.layout.shortcuts[1],
-            w < 805.,
+            w < 790. || s.layout.font_size > 16,
             p,
             |s| s.toggle(Page::Settings),
         ))
@@ -209,9 +320,10 @@ fn dialog(s: &State, p: Palette, w: f32, h: f32) -> El {
             s.layout.settings_size[1].max(424.),
         ),
         Page::Jump => (611., 493.),
-        Page::Logs => (855., 546.),
+        Page::Import => (620., 496.),
+        Page::Logs => unreachable!(),
         Page::Trust => (515., 322.),
-        Page::Usage => (640., 440.),
+        Page::Usage => (660., 500.),
         Page::Environment => (880., 613.),
     };
     let width = max_w.min(w - 42.);
@@ -229,9 +341,8 @@ fn dialog(s: &State, p: Palette, w: f32, h: f32) -> El {
         Page::Services => col()
             .fill(p.bg)
             .child(
-                row()
+                control_row()
                     .key("services-title")
-                    .center_y()
                     .px(15.)
                     .h(47.)
                     .gap(9.)
@@ -262,8 +373,9 @@ fn dialog(s: &State, p: Palette, w: f32, h: f32) -> El {
             .child(services::view(s, p, width).w(width).h(height - 48.)),
         Page::Settings => settings::view(s, p, width, height),
         Page::Usage => usage::view(s, p, width, height),
-        Page::Logs => projects::logs(s, p),
+        Page::Logs => unreachable!(),
         Page::Jump => jump::view(s, p),
+        Page::Import => crate::import::view(s, p, width, height),
         Page::Environment => environment::view(s, p, width, height),
         Page::Trust => projects::review(s, p),
         Page::Traffic => unreachable!(),
@@ -332,7 +444,7 @@ fn dialog(s: &State, p: Palette, w: f32, h: f32) -> El {
             if s.page == Page::Settings && s.rebinding.is_some() {
                 s.rebinding = None;
             } else if s.page != Page::Services || !s.services.escape() {
-                s.navigate(Page::Traffic);
+                s.dismiss_dialog();
             }
             s.finish_action(tx);
         })
@@ -345,13 +457,12 @@ fn dialog(s: &State, p: Palette, w: f32, h: f32) -> El {
 }
 
 fn notice(message: &str, p: Palette, w: f32) -> El {
-    row()
+    control_row()
         .key("notice")
         .w(w)
         .h(42.)
         .px(11.)
         .gap(9.)
-        .center_y()
         .fill(p.card)
         .border(1., p.red.alpha(0.45))
         .radius(9.)
@@ -367,7 +478,7 @@ fn notice(message: &str, p: Palette, w: f32) -> El {
         }))
 }
 
-pub fn view(s: &State, p: Palette, w: f32, h: f32) -> El {
+pub fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
     let compact = s.layout.collapsed;
     let max_width = (w * 0.41).min(458.).min(w - 505.).max(198.);
     let side = if compact {
@@ -381,14 +492,22 @@ pub fn view(s: &State, p: Palette, w: f32, h: f32) -> El {
         .size(main_w, h)
         .child(toolbar(s, p, main_w))
         .child(el().h(1.).fill(p.line));
-    let mut area_h = h - 49.;
+    let mut area_h = h - 80.;
     if let Some(warning) = &s.warning
-        && s.page == Page::Traffic
+        && matches!(s.page, Page::Traffic | Page::Logs)
     {
         area_h -= 42.;
         content = content.child(notice(warning, p, main_w));
     }
-    content = content.child(traffic::view(s, p, main_w, area_h.max(260.)).h(area_h.max(260.)));
+    let area = if s.page == Page::Logs {
+        projects::logs(s, p)
+    } else {
+        traffic::view(s, p, main_w, area_h, animate)
+    };
+    content = content
+        .child(area.size(main_w, area_h))
+        .child(el().h(1.).fill(p.line))
+        .child(status(s, p, main_w));
     let grip = el()
         .key("sidebar-grip")
         .absolute(side - 3., 0.)
@@ -414,7 +533,7 @@ pub fn view(s: &State, p: Palette, w: f32, h: f32) -> El {
                 s.save_layout();
             }
         });
-    let mut root = row()
+    let mut root = rune::row()
         .key("window")
         .size(w, h)
         .fill(p.bg)
@@ -422,7 +541,7 @@ pub fn view(s: &State, p: Palette, w: f32, h: f32) -> El {
         .child(el().w(1.).fill(p.line))
         .child(content)
         .child(grip);
-    if s.page != Page::Traffic {
+    if !matches!(s.page, Page::Traffic | Page::Logs) {
         root = root.child(dialog(s, p, w, h));
     }
     root

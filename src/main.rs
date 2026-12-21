@@ -43,7 +43,7 @@ async fn main() -> Result<()> {
         return branchquay::client::mcp(port);
     }
     if action == "help" || action == "--help" || action == "-h" {
-        println!("BranchQuay\n\nUsage: branchquay [--port PORT] serve [--http]\n       branchquay [--port PORT] state | scan | add PATH [DEPTH] | remove PATH\n       branchquay [--port PORT] trust ID | revoke ID | start ID | stop ID | logs ID | mcp");
+        println!("BranchQuay\n\nUsage: branchquay [--port PORT] serve [--http]\n       branchquay [--port PORT] state | scan | add PATH [DEPTH] | remove PATH\n       branchquay [--port PORT] trust ID | revoke ID | start ID | stop ID | logs ID | mcp\n       branchquay [--port PORT] engine [use ID | start [CPU MEMORY_GIB]] | runtime ID MODE");
         return Ok(());
     }
     let argument = || args.get(1).context("Missing argument");
@@ -58,6 +58,34 @@ async fn main() -> Result<()> {
                 bail!("Invalid ID");
             }
             branchquay::client::request(port, "GET", &format!("/api/logs/{id}"), None)?
+        }
+        "engine" => match &args[1..] {
+            [] => branchquay::client::request(port, "GET", "/api/engine", None)?,
+            [op, id] if op == "use" => branchquay::client::request(
+                port,
+                "POST",
+                "/api/engine/select",
+                Some(json!({"id":id})),
+            )?,
+            [op] if op == "start" => {
+                branchquay::client::request(port, "POST", "/api/engine/start", Some(json!({})))?
+            }
+            [op, cpu, memory] if op == "start" => branchquay::client::request(
+                port,
+                "POST",
+                "/api/engine/start",
+                Some(json!({"cpu":cpu.parse::<u32>()?,"memory":memory.parse::<u32>()?})),
+            )?,
+            _ => bail!("Expected engine, engine use ID or engine start [CPU MEMORY_GIB]"),
+        },
+        "runtime" => {
+            let mode = args.get(2).context("Expected runtime ID MODE")?;
+            branchquay::client::request(
+                port,
+                "POST",
+                "/api/runtime",
+                Some(json!({"id":argument()?,"runtime":(mode!="auto").then_some(mode)})),
+            )?
         }
         "scan" => branchquay::client::request(port, "POST", "/api/scan", Some(json!({})))?,
         "add" => {

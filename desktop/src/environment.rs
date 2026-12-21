@@ -1,5 +1,5 @@
 use crate::{Page, State, design::*};
-use rune::{El, Key, KeyEvent, TextEdit, Tx, col, row, spacer, text, text_input};
+use rune::{El, Key, KeyEvent, TextEdit, Tx, col, spacer, text, text_input};
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
 use serde_json::{Value, json};
 use std::{
@@ -149,7 +149,7 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 pub(crate) fn view(s: &State, p: Palette, width: f32, height: f32) -> El {
     let e = &s.env;
-    let mut files = row().gap(6.);
+    let mut files = control_row().gap(6.);
     for file in [".env.local", ".env", ".env.example"] {
         files = files.child(choice(
             format!("env-{file}"),
@@ -178,8 +178,7 @@ pub(crate) fn view(s: &State, p: Palette, width: f32, height: f32) -> El {
         .fill(p.card)
         .radius(12.)
         .child(
-            row()
-                .center_y()
+            control_row()
                 .gap(9.)
                 .child(bold(&title, 17., p.ink).min_w(0.).grow(1.).help(title))
                 .child(button(
@@ -197,9 +196,8 @@ pub(crate) fn view(s: &State, p: Palette, width: f32, height: f32) -> El {
         )
         .child(files.key("env-files"))
         .child(
-            row()
+            control_row()
                 .gap(8.)
-                .center_y()
                 .child(
                     field(
                         "env-search",
@@ -268,9 +266,8 @@ pub(crate) fn view(s: &State, p: Palette, width: f32, height: f32) -> El {
             s.tr("Saved", "저장됨", "保存済み")
         };
         body = body.child(
-            row()
+            control_row()
                 .key("env-status")
-                .center_y()
                 .child(label(status, 12., p.muted))
                 .child(spacer())
                 .child(label(
@@ -316,7 +313,7 @@ pub(crate) fn view(s: &State, p: Palette, width: f32, height: f32) -> El {
     }
     if e.confirm {
         body = body.child(
-            row()
+            control_row()
                 .key("env-confirm")
                 .gap(8.)
                 .child(label(
@@ -355,12 +352,12 @@ pub(crate) fn view(s: &State, p: Palette, width: f32, height: f32) -> El {
                 )),
         );
     } else if e.shown && e.file != ".env.example" && e.dirty() && !s.busy {
-        body = body.child(row().key("env-save-row").child(spacer()).child(primary(
-            "env-save",
-            s.tr("Save", "저장", "保存"),
-            p,
-            save,
-        )));
+        body = body.child(
+            control_row()
+                .key("env-save-row")
+                .child(spacer())
+                .child(primary("env-save", s.tr("Save", "저장", "保存"), p, save)),
+        );
     }
     body
 }

@@ -56,6 +56,21 @@ pub fn scan(roots: &[Root]) -> Result<Vec<Project>> {
             &mut projects,
         )?;
     }
+    for project in &projects {
+        if let Some(checkout) = project
+            .path
+            .ancestors()
+            .find(|path| path.join(".git").exists())
+        {
+            if !checkouts.contains_key(checkout) {
+                if let Some(trees) = git_checkouts(checkout) {
+                    for tree in trees.iter() {
+                        checkouts.insert(tree.clone(), trees.clone());
+                    }
+                }
+            }
+        }
+    }
     projects.sort_by(|a, b| a.path.cmp(&b.path).then(a.name.cmp(&b.name)));
     let mut counts = HashMap::new();
     for p in &projects {
@@ -67,29 +82,53 @@ pub fn scan(roots: &[Root]) -> Result<Vec<Project>> {
             .ancestors()
             .find_map(|dir| checkouts.get(dir).map(|trees| (dir, trees)))
         {
-            let repository = siblings[0]
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
-            let current = checkout.file_name().unwrap_or_default().to_string_lossy();
-            p.worktree_group = Some(if p.name == current {
-                repository.into_owned()
-            } else if p.runtime == "supabase" && p.name == format!("{current}-supabase") {
-                format!("{repository} / Supabase")
-            } else {
-                format!("{repository} / {}", p.name)
-            });
-            p.linked_roots = roots
-                .iter()
-                .filter(|root| siblings.iter().any(|tree| tree.starts_with(&root.path)))
-                .map(|root| root.path.clone())
-                .collect();
+            p.repository_path = siblings.first().cloned();
+            p.checkout_path = Some(checkout.to_path_buf());
+            if siblings.len() > 1 {
+                let repository = siblings[0]
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                let current = checkout.file_name().unwrap_or_default().to_string_lossy();
+                p.worktree_group = Some(if p.name == current {
+                    repository.into_owned()
+                } else if p.runtime == "supabase" && p.name == format!("{current}-supabase") {
+                    format!("{repository} / Supabase")
+                } else {
+                    format!("{repository} / {}", p.name)
+                });
+                p.linked_roots = roots
+                    .iter()
+                    .filter(|root| siblings.iter().any(|tree| tree.starts_with(&root.path)))
+                    .map(|root| root.path.clone())
+                    .collect();
+            }
         }
+        p.node_version = crate::node::requested(p);
         if counts[&p.domain] > 1 {
             p.domain = format!("{}.{}", p.id, p.domain);
         }
     }
     Ok(projects)
+}
+
+fn git_checkouts(path: &Path) -> Option<Arc<[PathBuf]>> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let trees: Arc<[PathBuf]> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|field| field.strip_prefix(b"worktree "))
+        .map(|raw| PathBuf::from(std::ffi::OsStr::from_bytes(raw)))
+        .collect();
+    (!trees.is_empty()).then_some(trees)
 }
 
 fn walk(
@@ -111,27 +150,12 @@ fn walk(
     }
     let first_visit = visited.insert(path.clone(), depth).is_none();
     if first_visit && path.join(".git").exists() && !checkouts.contains_key(&path) {
-        if let Ok(output) = Command::new("git")
-            .arg("-C")
-            .arg(&path)
-            .args(["worktree", "list", "--porcelain", "-z"])
-            .output()
-        {
-            if output.status.success() {
-                let trees: Arc<[PathBuf]> = output
-                    .stdout
-                    .split(|byte| *byte == 0)
-                    .filter_map(|field| field.strip_prefix(b"worktree "))
-                    .map(|raw| PathBuf::from(std::ffi::OsStr::from_bytes(raw)))
-                    .collect();
-                if trees.len() > 1 {
-                    for tree in trees.iter() {
-                        checkouts.insert(tree.clone(), trees.clone());
-                    }
-                    for tree in trees.iter().filter(|tree| **tree != path) {
-                        walk(tree, depth, visited, checkouts, out)?;
-                    }
-                }
+        if let Some(trees) = git_checkouts(&path) {
+            for tree in trees.iter() {
+                checkouts.insert(tree.clone(), trees.clone());
+            }
+            for tree in trees.iter().filter(|tree| **tree != path) {
+                walk(tree, depth, visited, checkouts, out)?;
             }
         }
     }
@@ -194,6 +218,15 @@ fn walk(
                     Some(_) => anyhow::bail!("command must be a string or array"),
                     None => vec![],
                 };
+                if matches!(project.runtime.as_str(), "docker-php" | "docker-php-mix") {
+                    anyhow::ensure!(
+                        project.command.is_empty() && service.port.is_none(),
+                        "docker-php uses the built-in Laravel server"
+                    );
+                    let docker = fs::read_to_string(target.join("Dockerfile")).ok();
+                    let runtime = project.runtime.clone();
+                    apply_runtime(&mut project, &runtime, docker.as_deref());
+                }
                 project.worker_of = service.worker_of;
                 if project.worker_of.is_some() {
                     anyhow::ensure!(
@@ -201,11 +234,14 @@ fn walk(
                         "worker requires process runtime and command"
                     );
                 }
-                project.port = service.port.unwrap_or(if project.runtime == "supabase" {
-                    54321
-                } else {
-                    0
-                });
+                if let Some(port) = service.port {
+                    project.port = port;
+                } else if project.runtime == "docker" {
+                    project.port = fs::read_to_string(target.join("Dockerfile"))
+                        .ok()
+                        .and_then(|s| exposed_port(&s))
+                        .unwrap_or(0);
+                }
                 if let Some(domain) = service.domain {
                     project.domain = domain
                         .strip_suffix(".test")
@@ -362,10 +398,216 @@ fn new_project(
         worker_of: None,
         worktree_group: None,
         linked_roots: Vec::new(),
+        repository_path: None,
+        ..Default::default()
+    }
+}
+
+fn compose_file(path: &Path) -> Option<PathBuf> {
+    [
+        "compose.yaml",
+        "compose.yml",
+        "docker-compose.yaml",
+        "docker-compose.yml",
+    ]
+    .into_iter()
+    .map(|name| path.join(name))
+    .find(|file| file.is_file())
+}
+
+fn exposed_port(text: &str) -> Option<u16> {
+    let mut ports = vec![];
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        match fields
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase()
+            .as_str()
+        {
+            "FROM" => ports.clear(),
+            "EXPOSE" => {
+                for item in fields.take_while(|v| !v.starts_with('#')) {
+                    if let Ok(port) = item.trim_end_matches("/tcp").parse::<u16>() {
+                        if port != 0 && !ports.contains(&port) {
+                            ports.push(port)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let [port] = ports.as_slice() {
+        Some(*port)
+    } else {
+        None
     }
 }
 
 fn detect(path: &Path) -> Option<Project> {
+    let dockerfile = path.join("Dockerfile");
+    let docker = fs::read_to_string(&dockerfile).ok();
+    let compose = compose_file(path).is_some();
+    let name = path.file_name()?.to_string_lossy();
+    let mut project = if let Some(local) = local_project(path) {
+        local
+    } else if compose {
+        new_project(path, &name, "compose", "compose", &[])
+    } else if docker.is_some() {
+        new_project(path, &name, "dockerfile", "docker", &[])
+    } else {
+        return None;
+    };
+    if project.runtime == "process" {
+        project.runtime_options.push("process".into());
+    }
+    if let Some(text) = docker.as_deref() {
+        if project.framework == "laravel" && crate::php_image::base_image(text).is_some() {
+            project.runtime_options.insert(0, "docker-php".into());
+            if crate::php_image::mix_script(path).is_some()
+                && crate::php_image::missing_assets(path)
+            {
+                project.runtime_options.insert(1, "docker-php-mix".into());
+            }
+        }
+        if exposed_port(text).is_some() || project.runtime == "docker" {
+            project.runtime_options.push("docker".into());
+        }
+    }
+    if compose {
+        project.runtime_options.push("compose".into());
+    }
+    let default = project
+        .runtime_options
+        .first()
+        .filter(|s| s.starts_with("docker-php"))
+        .unwrap_or(&project.runtime)
+        .clone();
+    if default != "process" {
+        apply_runtime(&mut project, &default, docker.as_deref());
+    }
+    Some(project)
+}
+
+fn apply_runtime(p: &mut Project, runtime: &str, docker: Option<&str>) {
+    p.runtime = runtime.to_owned();
+    p.open_path = None;
+    p.command.clear();
+    p.port = 0;
+    p.runtime_image = None;
+    p.asset_build = None;
+    p.node_version = None;
+    match runtime {
+        "docker-php" | "docker-php-mix" => {
+            if runtime == "docker-php" && crate::php_image::missing_assets(&p.path) {
+                p.open_path = crate::php_image::documentation_path(&p.path);
+            }
+            if runtime == "docker-php-mix" {
+                p.asset_build = crate::php_image::mix_script(&p.path).map(String::from);
+            }
+            p.runtime_image = docker.and_then(crate::php_image::base_image);
+            p.port = 8000;
+            p.command = vec![
+                "php".into(),
+                "artisan".into(),
+                "serve".into(),
+                "--host=0.0.0.0".into(),
+                format!("--port={}", p.port),
+            ];
+        }
+        "docker" => p.port = docker.and_then(exposed_port).unwrap_or(0),
+        _ => {}
+    }
+}
+
+pub(crate) fn choose(p: &mut Project, runtime: &str) -> Result<()> {
+    anyhow::ensure!(
+        p.runtime_options.iter().any(|option| option == runtime),
+        "Runtime unavailable for this project"
+    );
+    if p.runtime == runtime {
+        return Ok(());
+    }
+    if runtime == "process" {
+        let local = local_project(&p.path).context("No local command")?;
+        p.runtime = local.runtime;
+        p.open_path = None;
+        p.command = local.command;
+        p.node_version = crate::node::requested(p);
+        p.port = local.port;
+        p.runtime_image = None;
+        p.asset_build = None;
+    } else {
+        let docker = fs::read_to_string(p.path.join("Dockerfile")).ok();
+        apply_runtime(p, runtime, docker.as_deref());
+    }
+    Ok(())
+}
+
+pub(crate) fn definition_digest(p: &Project) -> Option<String> {
+    let path = match p.runtime.as_str() {
+        "docker" | "docker-php" | "docker-php-mix" => p.path.join("Dockerfile"),
+        "compose" => compose_file(&p.path)?,
+        _ => return None,
+    };
+    let mut hash = Sha256::new();
+    std::io::copy(&mut fs::File::open(path).ok()?, &mut hash).ok()?;
+    if p.runtime != "compose" {
+        if let Ok(mut ignore) = fs::File::open(p.path.join(".dockerignore")) {
+            if ignore.metadata().ok()?.is_file() {
+                hash.update(b"\0.dockerignore\0");
+                std::io::copy(&mut ignore, &mut hash).ok()?;
+            }
+        }
+    }
+    if p.asset_build.is_some() {
+        for name in [
+            "webpack.mix.js",
+            "package.json",
+            "package-lock.json",
+            "yarn.lock",
+        ] {
+            if let Ok(mut file) = fs::File::open(p.path.join(name)) {
+                hash.update(name);
+                std::io::copy(&mut file, &mut hash).ok()?;
+            }
+        }
+    }
+    Some(format!("{:x}", hash.finalize()))
+}
+
+pub(crate) fn package_manager(path: &Path) -> &'static str {
+    let package_root = path
+        .ancestors()
+        .find(|parent| {
+            [
+                "pnpm-lock.yaml",
+                "pnpm-workspace.yaml",
+                "yarn.lock",
+                "bun.lockb",
+                "bun.lock",
+                "package-lock.json",
+                ".git",
+            ]
+            .iter()
+            .any(|f| parent.join(f).exists())
+        })
+        .unwrap_or(path);
+    if package_root.join("pnpm-lock.yaml").exists()
+        || package_root.join("pnpm-workspace.yaml").exists()
+    {
+        "pnpm"
+    } else if package_root.join("yarn.lock").exists() {
+        "yarn"
+    } else if package_root.join("bun.lock").exists() || package_root.join("bun.lockb").exists() {
+        "bun"
+    } else {
+        "npm"
+    }
+}
+
+fn local_project(path: &Path) -> Option<Project> {
     let name = path.file_name()?.to_string_lossy().into_owned();
     if path.join("artisan").is_file() {
         return Some(new_project(
@@ -446,6 +688,21 @@ fn detect(path: &Path) -> Option<Project> {
         let script = ["dev", "serve", "start"]
             .into_iter()
             .find(|s| scripts.is_some_and(|v| v.contains_key(*s)));
+        if let Some(task) = script.and_then(|key| p["scripts"][key].as_str()) {
+            let words: Vec<_> = task.split_whitespace().collect();
+            if matches!(
+                words.as_slice(),
+                ["turbo", "run", "dev" | "start", ..]
+                    | ["turbo", "dev", ..]
+                    | ["nx", "run-many", ..]
+                    | ["pnpm", "-r" | "--recursive", ..]
+            ) && (p.get("workspaces").is_some()
+                || path.join("pnpm-workspace.yaml").is_file()
+                || path.join("nx.json").is_file())
+            {
+                return None;
+            }
+        }
         if framework == "nextjs" {
             let chosen = script.and_then(|key| p["scripts"][key].as_str());
             let direct = match chosen {
@@ -501,15 +758,7 @@ fn detect(path: &Path) -> Option<Project> {
             }
         }
         if let Some(script) = script {
-            let manager = if path.join("pnpm-lock.yaml").exists() {
-                "pnpm"
-            } else if path.join("yarn.lock").exists() {
-                "yarn"
-            } else if path.join("bun.lock").exists() || path.join("bun.lockb").exists() {
-                "bun"
-            } else {
-                "npm"
-            };
+            let manager = package_manager(path);
             let mut command = vec![manager, "run", script];
             let direct_next_script = framework == "nextjs"
                 && p["scripts"][script].as_str().is_some_and(|value| {
@@ -540,28 +789,6 @@ fn detect(path: &Path) -> Option<Project> {
             }
             return Some(new_project(path, &name, framework, "process", &command));
         }
-    }
-    if path.join("compose.yaml").is_file()
-        || path.join("compose.yml").is_file()
-        || path.join("docker-compose.yml").is_file()
-        || path.join("docker-compose.yaml").is_file()
-    {
-        return Some(new_project(path, &name, "compose", "compose", &[]));
-    }
-    if path.join("Dockerfile").is_file() {
-        let mut project = new_project(path, &name, "dockerfile", "docker", &[]);
-        project.port = fs::read_to_string(path.join("Dockerfile"))
-            .ok()
-            .and_then(|text| {
-                text.lines().find_map(|line| {
-                    let mut parts = line.split_whitespace();
-                    (parts.next()?.eq_ignore_ascii_case("EXPOSE"))
-                        .then(|| parts.next()?.split('/').next()?.parse::<u16>().ok())
-                        .flatten()
-                })
-            })
-            .unwrap_or(0);
-        return Some(project);
     }
     if path.join("Cargo.toml").is_file() {
         return Some(new_project(
@@ -888,6 +1115,52 @@ mod tests {
             .contains(&"{port}".to_string()));
     }
     #[test]
+    fn discovers_single_checkout_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .arg("init")
+            .output()
+            .unwrap()
+            .status
+            .success());
+        fs::write(dir.path().join("index.html"), "hello").unwrap();
+        let checkout = dir.path().canonicalize().unwrap();
+        let projects = scan(&[Root {
+            path: checkout.clone(),
+            depth: 0,
+        }])
+        .unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].repository_path.as_ref(), Some(&checkout));
+        assert_eq!(projects[0].checkout_path.as_ref(), Some(&checkout));
+    }
+    #[test]
+    fn discovers_checkout_identity_for_nested_scan_root() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .arg("init")
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let app = dir.path().join("web");
+        fs::create_dir(&app).unwrap();
+        fs::write(app.join("index.html"), "hello").unwrap();
+        let checkout = dir.path().canonicalize().unwrap();
+        let projects = scan(&[Root {
+            path: app,
+            depth: 0,
+        }])
+        .unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].repository_path.as_ref(), Some(&checkout));
+        assert_eq!(projects[0].checkout_path.as_ref(), Some(&checkout));
+    }
+    #[test]
     fn discovers_external_worktree() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repository");
@@ -932,6 +1205,8 @@ mod tests {
         let feature = projects.iter().find(|p| p["branch"] == "feature").unwrap();
         assert_eq!(feature["name"], "other");
         assert_eq!(feature["worktree_group"], "repository");
+        assert_eq!(feature["repository_path"], serde_json::json!(repo));
+        assert_eq!(feature["checkout_path"], serde_json::json!(tree));
         assert_eq!(feature["linked_roots"], serde_json::json!([repo]));
         let id = &feature["id"];
         state.action("trust", serde_json::json!({"id":id})).unwrap();
@@ -946,6 +1221,26 @@ mod tests {
             .iter()
             .any(|p| p["id"] == *id && p["trusted"] == true));
     }
+    #[test]
+    fn dockerfile_ports_follow_the_final_stage_and_explicit_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("Dockerfile"),
+            "FROM scratch AS builder\nEXPOSE 22\nFROM scratch\nEXPOSE 8080/tcp 9090/udp\n",
+        )
+        .unwrap();
+        let roots = [Root {
+            path: dir.path().into(),
+            depth: 0,
+        }];
+        assert_eq!(scan(&roots).unwrap()[0].port, 8080);
+        let file = dir.path().join("branchquay.toml");
+        fs::write(&file, "[services.web]\nruntime='docker'").unwrap();
+        assert_eq!(scan(&roots).unwrap()[0].port, 8080);
+        fs::write(file, "[services.web]\nruntime='docker'\nport=8081").unwrap();
+        assert_eq!(scan(&roots).unwrap()[0].port, 8081);
+    }
+
     #[test]
     fn detects_supabase() {
         let dir = tempfile::tempdir().unwrap();

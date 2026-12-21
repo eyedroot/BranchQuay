@@ -1,5 +1,5 @@
 use crate::{State, design::*};
-use rune::{El, col, el, row};
+use rune::{El, col, el};
 use std::{os::unix::fs::PermissionsExt, path::Path};
 
 pub(crate) fn check_tools(s: &mut State) {
@@ -37,7 +37,10 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                 .unwrap_or("");
             match name {
                 "git" => true,
-                "docker" => matches!(runtime, "docker" | "compose"),
+                "docker" => matches!(
+                    runtime,
+                    "docker" | "compose" | "docker-php" | "docker-php-mix" | "supabase"
+                ),
                 "supabase" => runtime == "supabase",
                 "node" => {
                     matches!(command, "npm" | "pnpm" | "yarn" | "bun" | "node")
@@ -47,7 +50,7 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
                 "ruby" => command == "bin/rails" || command == "ruby",
                 "cargo" => command == "cargo",
                 "java" => matches!(command, "mvn" | "./mvnw" | "gradle" | "./gradlew" | "java"),
-                _ => command == name,
+                _ => runtime == "process" && command == name,
             }
         });
         let status = if found {
@@ -58,10 +61,9 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
             s.tr("Optional", "선택 사항", "任意")
         };
         checks = checks.child(
-            row()
+            control_row()
                 .key(format!("check-{name}"))
                 .h(34.)
-                .center_y()
                 .gap(9.)
                 .child(el().size(7., 7.).radius(4.).fill(if found {
                     p.green
@@ -79,13 +81,13 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
         );
     }
     col().gap(14.)
-        .child(row().center_y()
+        .child(control_row()
             .child(bold(s.tr("Installation", "설치 상태", "インストール状況"), 20., p.ink).grow(1.))
             .child(button("recheck-tools", s.tr("Check again", "다시 확인", "再確認"), p, check_tools)))
         .child(group(p)
-            .child(row().center_y().child(label("BranchQuay", 13., p.ink).grow(1.)).child(mono(env!("CARGO_PKG_VERSION"), 12., p.muted)))
+            .child(control_row().child(label("BranchQuay", 13., p.ink).grow(1.)).child(mono(env!("CARGO_PKG_VERSION"), 12., p.muted)))
             .child(el().h(1.).fill(p.line))
-            .child(row().center_y().child(label(s.tr("Embedded engine", "내장 엔진", "内蔵エンジン"), 13., p.ink).grow(1.)).child(mono(branchquay::VERSION, 12., p.muted))))
+            .child(control_row().child(label(s.tr("Embedded engine", "내장 엔진", "内蔵エンジン"), 13., p.ink).grow(1.)).child(mono(branchquay::VERSION, 12., p.muted))))
         .child(label(s.tr("Tools used by detected projects are marked as needed. Install missing tools, then choose Check again. Restart the app if the PATH changed.", "감지된 프로젝트에 필요한 도구를 표시합니다. 빠진 도구를 설치하고 다시 확인하세요. PATH를 변경했다면 앱을 다시 실행하세요.", "検出されたプロジェクトに必要なツールを表示します。不足分をインストールして再確認してください。PATH を変更した場合はアプリを再起動してください。"), 13., p.muted).wrap())
         .child(checks)
 }
@@ -106,56 +108,47 @@ pub(crate) fn mcp(s: &State, p: Palette) -> El {
     let port = crate::bridge::port();
     let capabilities = group(p)
         .child(
-            row()
-                .center_y()
-                .child(mono("state", 13., p.ink).w(75.))
-                .child(
-                    label(
-                        s.tr(
-                            "Read project paths and traffic summaries",
-                            "프로젝트 경로와 요청 요약 조회",
-                            "プロジェクトと通信の概要を取得",
-                        ),
-                        12.,
-                        p.muted,
-                    )
-                    .grow(1.)
-                    .min_w(0.),
-                ),
+            control_row().child(mono("state", 13., p.ink).w(75.)).child(
+                label(
+                    s.tr(
+                        "Read project paths and traffic summaries",
+                        "프로젝트 경로와 요청 요약 조회",
+                        "プロジェクトと通信の概要を取得",
+                    ),
+                    12.,
+                    p.muted,
+                )
+                .grow(1.)
+                .min_w(0.),
+            ),
         )
         .child(el().h(1.).fill(p.line))
         .child(
-            row()
-                .center_y()
-                .child(mono("start", 13., p.ink).w(75.))
-                .child(
-                    label(
-                        s.tr(
-                            "Start trusted projects",
-                            "신뢰한 프로젝트 시작",
-                            "信頼済みプロジェクトを起動",
-                        ),
-                        12.,
-                        p.muted,
-                    )
-                    .grow(1.)
-                    .min_w(0.),
-                ),
+            control_row().child(mono("start", 13., p.ink).w(75.)).child(
+                label(
+                    s.tr(
+                        "Start trusted projects",
+                        "신뢰한 프로젝트 시작",
+                        "信頼済みプロジェクトを起動",
+                    ),
+                    12.,
+                    p.muted,
+                )
+                .grow(1.)
+                .min_w(0.),
+            ),
         )
         .child(el().h(1.).fill(p.line))
         .child(
-            row()
-                .center_y()
-                .child(mono("stop", 13., p.ink).w(75.))
-                .child(
-                    label(
-                        s.tr("Stop projects", "프로젝트 중지", "プロジェクトを停止"),
-                        12.,
-                        p.muted,
-                    )
-                    .grow(1.)
-                    .min_w(0.),
-                ),
+            control_row().child(mono("stop", 13., p.ink).w(75.)).child(
+                label(
+                    s.tr("Stop projects", "프로젝트 중지", "プロジェクトを停止"),
+                    12.,
+                    p.muted,
+                )
+                .grow(1.)
+                .min_w(0.),
+            ),
         );
     let mut content = col()
         .gap(14.)

@@ -15,7 +15,11 @@ pub fn request(port: u16, method: &str, path: &str, body: Option<Value>) -> Resu
         "--silent",
         "--show-error",
         "--max-time",
-        "120",
+        if matches!(path, "/api/start" | "/api/engine/start") {
+            "1800"
+        } else {
+            "120"
+        },
         "--request",
         method,
         "--header",

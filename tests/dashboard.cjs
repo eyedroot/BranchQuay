@@ -83,7 +83,52 @@ async function main() {
     await page.click('nav [data-view="settings"]');
     await page.click("#roots .row button");
     await page.waitForSelector("#roots .row", { state: "detached" });
-    console.log("Dashboard smoke passed");
+    fs.writeFileSync(path.join(project, "artisan"), "");
+    fs.writeFileSync(path.join(project, "Dockerfile"), "FROM php:8.2-cli");
+    await page.fill('#add-form [name="path"]', project);
+    await page.click("#add-form .primary");
+    await page.waitForSelector("#roots .row");
+    await page.click('nav [data-view="projects"]');
+    await page.click(".project");
+    await page.waitForSelector('#detail:has-text("php:8.2-cli")');
+    await page.selectOption("#project-runtime", "process");
+    await page.waitForFunction(async () => {
+      const data = await (await fetch("/api/state")).json();
+      return data.projects[0]?.runtime === "process";
+    });
+    await page.waitForSelector('#detail:has-text("로컬 프로세스")');
+    await page.selectOption("#project-runtime", "");
+    await page.waitForSelector('#detail:has-text("php:8.2-cli")');
+    await page.click("#close");
+    await page.click('nav [data-view="services"]');
+    await page.waitForSelector("#docker-engine");
+    assert.equal(await page.inputValue("#docker-engine"), "auto");
+    const active = await page.evaluate(async () => (await (await fetch("/api/engine")).json()).id);
+    await page.selectOption("#docker-engine", active);
+    await page.waitForFunction(async () => !(await (await fetch("/api/engine")).json()).automatic);
+    await page.waitForFunction((value) => document.querySelector("#docker-engine")?.value === value, active);
+    await page.selectOption("#docker-engine", "auto");
+    await page.waitForFunction(async () => (await (await fetch("/api/engine")).json()).automatic);
+    await page.click('nav [data-view="projects"]');
+    const preset = { cpu: 2, memory: 3 };
+    await page.route("**/api/services", async (route) => {
+      const data = await (await route.fetch()).json();
+      data.docker = false;
+      Object.assign(data.engine, {
+        can_start: true, can_configure: true, limits: null, presets: [preset],
+      });
+      await route.fulfill({ json: data });
+    });
+    await page.route("**/api/engine/start", (route) => route.fulfill({ json: {} }));
+    await page.click('nav [data-view="services"]');
+    const limits = page.getByLabel("Colima 리소스 설정");
+    await limits.waitFor();
+    assert.equal(await limits.locator("option").count(), 2);
+    await limits.selectOption({ label: "2 CPU / 3 GiB" });
+    const launch = page.waitForRequest("**/api/engine/start");
+    await page.getByRole("button", { name: "엔진 시작" }).click();
+    assert.deepEqual((await launch).postDataJSON(), preset);
+    console.log("Dashboard smoke, runtime selector and engine switching passed");
   } finally {
     if (browser) await browser.close();
     server.kill("SIGTERM");

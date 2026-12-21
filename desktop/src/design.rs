@@ -1,5 +1,5 @@
 use crate::State;
-use rune::{Color, El, Family, Icon, TextEdit, TextStyle, Tx, row, text, text_input};
+use rune::{Color, El, Family, Icon, TextEdit, TextStyle, Tx, text, text_input};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
@@ -108,6 +108,12 @@ pub fn mono(value: impl Into<String>, px: f32, color: Color) -> El {
         .truncate()
 }
 
+pub const CONTROL_HEIGHT: f32 = 30.;
+
+pub fn control_row() -> El {
+    rune::row().center_y()
+}
+
 pub fn button(
     key: impl Into<String>,
     title: impl Into<String>,
@@ -115,12 +121,12 @@ pub fn button(
     action: impl Fn(&mut State) + 'static,
 ) -> El {
     let title = title.into();
-    row()
+    control_row()
         .key(key.into())
         .role("button")
         .focusable(true)
         .label(title.clone())
-        .h(29.)
+        .h(CONTROL_HEIGHT)
         .px(11.)
         .center()
         .radius(7.)
@@ -147,7 +153,7 @@ pub fn choice(
     action: impl Fn(&mut State) + 'static,
 ) -> El {
     let title = title.into();
-    row()
+    control_row()
         .key(key.into())
         .role("button")
         .label(title.clone())
@@ -243,13 +249,13 @@ pub fn tool(
     p: Palette,
     action: impl Fn(&mut State) + 'static,
 ) -> El {
-    row()
+    control_row()
         .key(key.into())
         .role("button")
         .focusable(true)
         .label(title.to_owned())
         .help(title.to_owned())
-        .size(29., 29.)
+        .size(CONTROL_HEIGHT, CONTROL_HEIGHT)
         .center()
         .radius(7.)
         .hover(p.hover)
@@ -267,9 +273,8 @@ pub fn field(
     p: Palette,
     get: fn(&mut State) -> &mut TextEdit,
 ) -> El {
-    row()
-        .h(30.)
-        .center_y()
+    control_row()
+        .h(CONTROL_HEIGHT)
         .gap(6.)
         .min_w(44.)
         .px(9.)
@@ -311,6 +316,7 @@ pub fn icon(name: &str, px: f32, color: Color) -> El {
             "M3 3L21 21M9 2H15M12 2V5M18 7L20 5M9 6A8 8 0 0 1 19 16M5 9A8 8 0 0 0 16 20"
         ),
         "log" => line!("log", "M5 5H19M5 10H19M5 15H15M5 20H12"),
+        "pin" => line!("pin", "M14 3L21 10L18 11L14 15V20L4 10H9L13 6ZM9 15L3 21"),
         "expand" => line!("expand", "M14 4H20V10M20 4L14 10M4 14V20H10M4 20L10 14"),
         "restore" => line!("restore", "M14 4V10H20M14 10L20 4M4 14H10V20M10 14L4 20"),
         "capture" => line!(
@@ -382,6 +388,12 @@ pub fn icon(name: &str, px: f32, color: Color) -> El {
             "search",
             "M17 10.5A6.5 6.5 0 1 1 4 10.5A6.5 6.5 0 1 1 17 10.5M15 15L21 21"
         ),
+        "star" => line!(
+            "star",
+            "M12 3L14.8 8.8L21 9.7L16.5 14L17.6 20.3L12 17.3L6.4 20.3L7.5 14L3 9.7L9.2 8.8Z"
+        ),
+        "pause" => line!("pause", "M7 5V19M17 5V19"),
+        "export" => line!("export", "M12 3V15M7 10L12 15L17 10M4 15V20H20V15"),
         "play" => line!("play", "M7 4L20 12L7 20Z"),
         "stop" => line!("stop", "M5 5H19V19H5Z"),
         "trash" => line!(

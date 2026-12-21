@@ -568,6 +568,73 @@ const services = (() => {
       section.append(description(error ? tr("error") : tr("loading")));
       return;
     }
+    if (data.engine) {
+      const engine = data.engine;
+      const panel = el("div", undefined, "engine-panel");
+      const controls = el("div", undefined, "service-actions");
+      const select = el("select");
+      select.id = "docker-engine";
+      select.setAttribute("aria-label", t("dockerEngine"));
+      const current = engine.automatic ? "auto" : engine.id;
+      const updateEngine = async (op, input) => {
+        if (busy) return;
+        cancelFetch();
+        busy = true;
+        render();
+        try {
+          await api("/api/engine/" + op, input);
+          error = "";
+        } catch (e) {
+          error = e.message || tr("failed");
+        } finally {
+          busy = false;
+          if (active()) {
+            render();
+            if (!error) refresh(true);
+          }
+        }
+      };
+      const options = [{ id: "auto", name: t("automatic") }, ...engine.options];
+      for (const { id, name } of options) {
+        const option = el("option", name);
+        option.value = id;
+        option.selected = id === current;
+        select.append(option);
+      }
+      select.disabled = busy;
+      select.onchange = () => {
+        if (!window.confirm(t("switchEngine"))) {
+          select.value = current;
+          return;
+        }
+        updateEngine("select", { id: select.value });
+      };
+      const label = el("label", t("dockerEngine"));
+      label.htmlFor = select.id;
+      controls.append(label, select, el("strong", engine.name));
+      if (engine.limits) {
+        const gib = (engine.limits.memory_bytes / 1073741824).toFixed(1);
+        controls.append(el("span", engine.limits.cpu + " CPU · " + gib + " GiB"));
+      }
+      if (!data.docker && engine.can_start) {
+        const limits = el("select");
+        if (engine.presets?.length) {
+          limits.setAttribute("aria-label", t("engineLimits"));
+          limits.append(new Option(t("keepLimits"), ""));
+          for (const [index, { cpu, memory }] of engine.presets.entries())
+            limits.append(new Option(cpu + " CPU / " + memory + " GiB", String(index)));
+          limits.disabled = busy;
+          controls.append(limits);
+        }
+        const start = button(t("startEngine"), () => {
+          updateEngine("start", limits.value ? engine.presets[limits.value] : {});
+        });
+        start.disabled = busy;
+        controls.append(start);
+      }
+      panel.append(controls, description(t("volumeHint")));
+      section.append(panel);
+    }
     if (!data.docker) section.append(el("p", tr("docker"), "service-warning"));
     const grid = el("div", undefined, "services-grid");
     for (const instance of data.instances || []) {

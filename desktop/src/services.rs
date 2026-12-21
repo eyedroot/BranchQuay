@@ -1,5 +1,5 @@
 use crate::{State, design::*};
-use rune::{El, ScrollSpec, TextEdit, col, el, row, text};
+use rune::{El, ScrollSpec, TextEdit, col, el, text};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -183,10 +183,9 @@ fn category(s: &State, kind: &str) -> &'static str {
 
 fn property(key: &str, title: &str, content: String, p: Palette, s: &State) -> El {
     let display = content.clone();
-    row()
+    control_row()
         .w_full()
         .gap(12.)
-        .center_y()
         .child(label(title, 12., p.muted).w(120.))
         .child(
             text(display)
@@ -216,8 +215,7 @@ fn menu(s: &State, p: Palette, width: f32) -> El {
         .gap(7.)
         .fill(p.card)
         .scroll(ScrollSpec::default());
-    let heading = row()
-        .center_y()
+    let heading = control_row()
         .gap(7.)
         .child(bold(
             s.tr("Instances", "인스턴스", "インスタンス"),
@@ -246,14 +244,13 @@ fn menu(s: &State, p: Palette, width: f32) -> El {
             "error" | "missing" => p.red,
             _ => p.muted,
         };
-        let line = row()
+        let line = control_row()
             .key(format!("service-{id}"))
             .h(54.)
             .w_full()
             .px(9.)
             .radius(9.)
             .gap(9.)
-            .center_y()
             .role("button")
             .label(title.clone())
             .focusable(true)
@@ -268,8 +265,7 @@ fn menu(s: &State, p: Palette, width: f32) -> El {
                     .grow(1.)
                     .child(bold(title, 13., p.ink))
                     .child(
-                        row()
-                            .center_y()
+                        control_row()
                             .gap(5.)
                             .child(el().size(6., 6.).radius(3.).fill(tint))
                             .child(label(
@@ -308,10 +304,9 @@ fn menu(s: &State, p: Palette, width: f32) -> El {
     }
     for archived in items(&services.data, "archived") {
         let id = value(archived, "id");
-        let mut item = row()
+        let mut item = control_row()
             .gap(6.)
             .h(35.)
-            .center_y()
             .child(label(value(archived, "name"), 12.5, p.ink).w(0.).grow(1.));
         if services.data["docker"] == true && !s.busy {
             item = item.child(button(
@@ -356,7 +351,7 @@ fn catalog(s: &State, p: Palette, width: f32) -> El {
             search,
         ));
     let query = services.search.text.trim().to_lowercase();
-    let mut tiles = row().gap(10.);
+    let mut tiles = rune::row().gap(10.);
     let columns = if width >= 720. { 3 } else { 2 };
     let tile_w = (width - (columns - 1) as f32 * 10.) / columns as f32;
     let mut count = 0;
@@ -371,7 +366,7 @@ fn catalog(s: &State, p: Palette, width: f32) -> El {
             continue;
         }
         let version = entry["versions"][0].as_str().unwrap_or("").to_owned();
-        let tile = row()
+        let tile = control_row()
             .key(format!("catalog-{kind}"))
             .role("button")
             .focusable(true)
@@ -384,7 +379,6 @@ fn catalog(s: &State, p: Palette, width: f32) -> El {
             .fill(p.card)
             .border(1., p.line)
             .hover(p.soft)
-            .center_y()
             .child(mark(&kind, p))
             .child(
                 col()
@@ -413,7 +407,7 @@ fn catalog(s: &State, p: Palette, width: f32) -> El {
         count += 1;
         if count % columns == 0 {
             main = main.child(tiles);
-            tiles = row().gap(10.);
+            tiles = rune::row().gap(10.);
         }
     }
     if count % columns != 0 {
@@ -469,7 +463,7 @@ fn configure(s: &State, p: Palette) -> El {
             s.services.screen = Screen::Catalog
         });
     };
-    let mut versions = row().center_y().gap(3.);
+    let mut versions = control_row().gap(3.);
     for version in items(entry, "versions").iter().filter_map(Value::as_str) {
         let v = version.to_owned();
         versions = versions.child(choice(
@@ -491,8 +485,7 @@ fn configure(s: &State, p: Palette) -> El {
         ))
         .child(el().h(1.).fill(p.line))
         .child(
-            row()
-                .center_y()
+            control_row()
                 .child(label(s.tr("Version", "버전", "バージョン"), 13., p.ink))
                 .child(rune::spacer())
                 .child(versions),
@@ -504,8 +497,7 @@ fn configure(s: &State, p: Palette) -> El {
         ))
         .child(el().h(1.).fill(p.line))
         .child(
-            row()
-                .center_y()
+            control_row()
                 .child(label(
                     s.tr("Local port", "로컬 포트", "ローカルポート"),
                     13.,
@@ -516,8 +508,7 @@ fn configure(s: &State, p: Palette) -> El {
         );
     if entry["web_port"].is_number() {
         config = config.child(
-            row()
-                .center_y()
+            control_row()
                 .child(label(
                     s.tr("Web UI port", "웹 UI 포트", "Web UI ポート"),
                     13.,
@@ -531,9 +522,8 @@ fn configure(s: &State, p: Palette) -> El {
         .key("configuration")
         .gap(16.)
         .child(
-            row()
+            control_row()
                 .gap(10.)
-                .center_y()
                 .child(tool(
                     "service-back",
                     "back",
@@ -569,7 +559,7 @@ fn configure(s: &State, p: Palette) -> El {
     };
     layout = layout.child(label(message, 12., p.muted));
     if !s.busy && form.data["docker"] == true {
-        layout = layout.child(row().child(rune::spacer()).child(primary(
+        layout = layout.child(control_row().child(rune::spacer()).child(primary(
             "service-create",
             s.tr("Create and start", "생성하고 시작", "作成して起動"),
             p,
@@ -592,10 +582,9 @@ fn detail(s: &State, p: Palette, item: &Value) -> El {
     let status = value(item, "status");
     let running = status == "running";
     let can_modify = !s.busy && svc.data["docker"] == true && status != "starting";
-    let mut header = row()
+    let mut header = control_row()
         .key("service-header")
         .gap(10.)
-        .center_y()
         .child(mark(&kind, p))
         .child(
             col()
@@ -744,7 +733,7 @@ fn detail(s: &State, p: Palette, item: &Value) -> El {
                     .key("archive-review")
                     .child(text(caution).color(p.ink).wrap())
                     .child(
-                        row()
+                        control_row()
                             .gap(8.)
                             .child(rune::spacer())
                             .child(button(
@@ -759,11 +748,14 @@ fn detail(s: &State, p: Palette, item: &Value) -> El {
                     ),
             );
         } else {
-            detail = detail.child(row().key("archive-actions").child(rune::spacer()).child(
-                danger("service-remove", archive, p, |s| {
-                    s.services.confirm_remove = true
-                }),
-            ));
+            detail = detail.child(
+                control_row()
+                    .key("archive-actions")
+                    .child(rune::spacer())
+                    .child(danger("service-remove", archive, p, |s| {
+                        s.services.confirm_remove = true
+                    })),
+            );
         }
     }
     detail
@@ -805,7 +797,7 @@ pub(crate) fn view(s: &State, p: Palette, width: f32) -> El {
         _ => catalog(s, p, content_w),
     };
     main = main.child(body);
-    row()
+    rune::row()
         .child(menu(s, p, menu_w).key("instance-list"))
         .child(el().key("instance-border").w(1.).fill(p.line))
         .child(
@@ -817,7 +809,7 @@ pub(crate) fn view(s: &State, p: Palette, width: f32) -> El {
                 .w(0.)
                 .py(23.)
                 .child(
-                    row()
+                    rune::row()
                         .w_full()
                         .child(rune::spacer())
                         .child(main)

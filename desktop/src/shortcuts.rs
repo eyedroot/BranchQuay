@@ -1,5 +1,26 @@
 use crate::{Page, State, design::*, layout::Layout, settings};
-use rune::{El, Key, KeyEvent, ScrollSpec, col, row, spacer};
+use rune::{El, Key, KeyEvent, ScrollSpec, col, spacer};
+
+// macOS may deliver a command letter in the current input source (e.g. ㅏ for K).
+pub fn physical_command(
+    ev: &KeyEvent,
+    physical: Option<rune::PhysicalKeyCode>,
+) -> Option<KeyEvent> {
+    if !matches!(ev.key, Key::Command(c) if !c.is_ascii())
+        || !ev.mods.cmd
+        || ev.mods.alt
+        || ev.mods.ctrl
+    {
+        return None;
+    }
+    let shortcut = rune::Shortcut::from_physical_key(physical?, ev.mods).ok()?;
+    let name = shortcut.key_name();
+    let c = name.chars().next()?;
+    (name.len() == 1 && c.is_ascii_alphabetic()).then_some(KeyEvent {
+        key: Key::Command(c.to_ascii_lowercase()),
+        mods: ev.mods,
+    })
+}
 
 fn chord(ev: &KeyEvent) -> Option<String> {
     let Key::Command(key) = ev.key else {
@@ -78,7 +99,7 @@ pub fn handle(s: &mut State, ev: &KeyEvent) -> bool {
         return false;
     };
     match index {
-        0 => s.toggle(Page::Jump),
+        0 => s.open_palette(),
         1 => s.toggle(Page::Settings),
         2 => s.toggle(Page::Usage),
         _ => s.toggle_sidebar(),
@@ -89,7 +110,7 @@ pub fn handle(s: &mut State, ev: &KeyEvent) -> bool {
 pub fn view(s: &State, p: Palette, _w: f32) -> El {
     let mut card = group(p);
     for (i, title) in [
-        s.tr("Go to site", "사이트 이동", "サイトに移動"),
+        s.tr("Quick search", "빠른 검색", "クイック検索"),
         s.tr("Settings", "설정", "設定"),
         s.tr("CPU and memory", "CPU와 메모리", "CPU とメモリ"),
         s.tr(
@@ -110,10 +131,9 @@ pub fn view(s: &State, p: Palette, _w: f32) -> El {
             card = card.child(rune::el().h(1.).fill(p.line));
         }
         card = card.child(
-            row()
+            control_row()
                 .h(36.)
                 .gap(6.)
-                .center_y()
                 .child(label(title, 13., p.ink))
                 .child(spacer())
                 .child(button(format!("bind-{i}"), value, p, move |s| {
@@ -144,9 +164,9 @@ pub fn view(s: &State, p: Palette, _w: f32) -> El {
         (
             "⌘1 / ⌘2 / ⌘3",
             s.tr(
-                "Sites, services, workspace",
-                "사이트, 서비스, 작업 화면",
-                "サイト、サービス、作業画面",
+                "Traffic, requests, logs",
+                "트래픽, 요청, 로그",
+                "フロー、リクエスト、ログ",
             ),
         ),
         (
@@ -160,9 +180,9 @@ pub fn view(s: &State, p: Palette, _w: f32) -> El {
         (
             "⌘F / ⌘G / ⇧⌘G",
             s.tr(
-                "Find and navigate in environment editor",
-                "환경 변수 찾기와 이동",
-                "環境変数の検索と移動",
+                "Find requests or environment variables",
+                "요청 또는 환경 변수 검색",
+                "リクエストまたは環境変数を検索",
             ),
         ),
         (
@@ -181,9 +201,8 @@ pub fn view(s: &State, p: Palette, _w: f32) -> El {
             fixed = fixed.child(rune::el().h(1.).fill(p.line));
         }
         fixed = fixed.child(
-            row()
+            control_row()
                 .h(35.)
-                .center_y()
                 .gap(8.)
                 .child(label(title, 13., p.ink).grow(1.).min_w(0.))
                 .child(mono(keys, 12., p.muted)),
@@ -222,9 +241,9 @@ pub fn view(s: &State, p: Palette, _w: f32) -> El {
         .child(
             label(
                 s.tr(
-                    "Return selects a site. ⌘Return opens its URL.",
-                    "사이트 이동에서 Return으로 선택하고 ⌘Return으로 브라우저에서 엽니다.",
-                    "Return で選択、⌘Return でブラウザに開きます。",
+                    "Return selects a site. ⌘Return opens a trusted URL. Type > to see commands.",
+                    "빠른 검색에서 Return으로 사이트를 선택하고 ⌘Return으로 신뢰한 사이트를 엽니다. >를 입력하면 명령이 표시됩니다.",
+                    "Return で選択、⌘Return で信頼済みサイトを開きます。> でコマンドを表示します。",
                 ),
                 12.,
                 p.muted,
@@ -241,4 +260,38 @@ pub fn view(s: &State, p: Palette, _w: f32) -> El {
                 s.save_layout();
             },
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::Mods;
+
+    fn command(c: char) -> KeyEvent {
+        KeyEvent {
+            key: Key::Command(c),
+            mods: Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn default_shortcuts_open_search_and_respect_custom_bindings() {
+        let mut s = State::default();
+        assert!(handle(&mut s, &command('k')));
+        assert_eq!(s.page, Page::Jump);
+        assert_eq!(s.next_focus, Some("palette-input"));
+        s.navigate(Page::Traffic);
+        s.layout.shortcuts[0] = "⌘J".into();
+        assert!(!handle(&mut s, &command('k')));
+        assert!(handle(&mut s, &command('j')));
+        assert_eq!(s.page, Page::Jump);
+        assert!(handle(&mut s, &command('b')));
+        assert!(s.layout.collapsed);
+        let mut with_option = command('j');
+        with_option.mods.alt = true;
+        assert!(!handle(&mut s, &with_option));
+    }
 }

@@ -209,8 +209,8 @@ fn random() -> Result<String> {
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
-fn docker() -> Command {
-    let mut command = Command::new("docker");
+fn docker(engine: &crate::engine::Engine) -> Command {
+    let mut command = engine.command();
     command.stdin(Stdio::null()).stderr(Stdio::null());
     command
 }
@@ -223,9 +223,9 @@ struct Container {
     cid: String,
     status: String,
 }
-fn inventory() -> Result<HashMap<String, Container>> {
+fn inventory(engine: &crate::engine::Engine) -> Result<HashMap<String, Container>> {
     let lines = run(
-        docker().args([
+        docker(engine).args([
             "ps",
             "-a",
             "--no-trunc",
@@ -318,9 +318,15 @@ impl Instance {
             json!({"id":self.id,"kind":self.kind,"name":self.name,"version":self.version,"port":self.port,"web_port":self.web_port,"status":status,"volume":spec.persistent.then(||self.volume()),"username":spec.username,"database":spec.database,"network":self.network(),"internal_port":spec.port,"auth":spec.auth,"error":null}),
         )
     }
-    fn prepare(&self, object: &str, name: &str, create: bool) -> Result<()> {
+    fn prepare(
+        &self,
+        engine: &crate::engine::Engine,
+        object: &str,
+        name: &str,
+        create: bool,
+    ) -> Result<()> {
         let matching = run(
-            docker().args([
+            docker(engine).args([
                 object,
                 "ls",
                 "--filter",
@@ -340,7 +346,7 @@ impl Instance {
             "Original volume not found. Check the Docker context."
         );
         ensure!(
-            !docker()
+            !docker(engine)
                 .args([object, "inspect", name])
                 .stdout(Stdio::null())
                 .status()?
@@ -348,30 +354,35 @@ impl Instance {
             "Resource already exists without expected ownership"
         );
         run(
-            docker().args([object, "create", "--label", &self.label(), name]),
+            docker(engine).args([object, "create", "--label", &self.label(), name]),
             "Cannot create private Docker resource",
         )?;
         Ok(())
     }
-    fn ensure_image(&self) -> Result<String> {
+    fn ensure_image(&self, engine: &crate::engine::Engine) -> Result<String> {
         let p = preset(&self.kind, &self.version)?;
         let image = format!("{}:{}", p.image, self.version);
-        if !docker()
+        if !docker(engine)
             .args(["image", "inspect", &image])
             .stdout(Stdio::null())
             .status()?
             .success()
         {
             run(
-                docker().args(["pull", &image]),
+                docker(engine).args(["pull", &image]),
                 "Image download failed. Check the Docker registry, platform and tag.",
             )?;
         }
         Ok(image)
     }
-    fn provision(&self, image: &str, fresh: bool) -> Result<String> {
+    fn provision(
+        &self,
+        engine: &crate::engine::Engine,
+        image: &str,
+        fresh: bool,
+    ) -> Result<String> {
         let p = preset(&self.kind, &self.version)?;
-        let mut cmd = docker();
+        let mut cmd = docker(engine);
         cmd.args([
             "create",
             "--pull=never",
@@ -395,7 +406,7 @@ impl Instance {
             if self.kind == "postgres" && self.version == "18" {
                 mount = "/var/lib/postgresql";
             }
-            self.prepare("volume", &self.volume(), fresh)?;
+            self.prepare(engine, "volume", &self.volume(), fresh)?;
             cmd.args([
                 "--mount",
                 &format!("type=volume,src={},dst={mount}", self.volume()),
@@ -404,7 +415,7 @@ impl Instance {
         if p.kind == "mongo" {
             cmd.args(["--tmpfs", "/data/configdb"]);
         }
-        self.prepare("network", &self.network(), true)?;
+        self.prepare(engine, "network", &self.network(), true)?;
         let mut env = Vec::new();
         let password = self.password.as_deref().unwrap_or_default();
         match p.kind {
@@ -463,12 +474,18 @@ struct ActiveServices {
 
 pub struct Services {
     dir: PathBuf,
+    engine: crate::engine::Engine,
     running: Mutex<ActiveServices>,
 }
 impl Services {
+    #[cfg(test)]
     pub fn new(dir: PathBuf) -> Self {
+        Self::with_engine(dir, crate::engine::Engine::default())
+    }
+    pub fn with_engine(dir: PathBuf, engine: crate::engine::Engine) -> Self {
         Self {
             dir,
+            engine,
             running: Default::default(),
         }
     }
@@ -516,7 +533,7 @@ impl Services {
     pub fn reopen(&self) {
         if let Ok(items) = self.load() {
             if !items.is_empty() {
-                if let Ok(containers) = inventory() {
+                if let Ok(containers) = inventory(&self.engine) {
                     self.update(&items, &containers)
                 }
             }
@@ -553,7 +570,7 @@ impl Services {
                 .find(|item| item.id == id && !item.archived)
                 .context("Unknown instance")?;
         }
-        let containers = inventory();
+        let containers = inventory(&self.engine);
         if op == "list" {
             let mut active = vec![];
             let mut archived = vec![];
@@ -579,7 +596,7 @@ impl Services {
                 .iter()
                 .find(|item| item.id == id)
                 .context("Unknown instance")?;
-            let mut command = docker();
+            let mut command = docker(&self.engine);
             command.args(["logs", "--tail", "200", &container.cid]);
             let logs = crate::runtime::container_log(command, item.password.as_deref())?;
             return Ok(json!({"logs": logs}));
@@ -624,15 +641,15 @@ impl Services {
                 password: if p.auth { Some(random()?) } else { None },
                 archived: false,
             };
-            let image = item.ensure_image()?;
+            let image = item.ensure_image(&self.engine)?;
             drop((port, web));
             items.push(item);
             self.store(&items)?;
             let item = items.last().unwrap();
-            let cid = match item.provision(&image, true) {
+            let cid = match item.provision(&self.engine, &image, true) {
                 Ok(cid) => cid,
                 Err(err) => {
-                    if !docker()
+                    if !docker(&self.engine)
                         .args(["volume", "inspect", &item.volume()])
                         .stdout(Stdio::null())
                         .status()?
@@ -645,7 +662,7 @@ impl Services {
                 }
             };
             run(
-                docker().args(["start", &cid]),
+                docker(&self.engine).args(["start", &cid]),
                 "Cannot start service. Check the port and Docker runtime.",
             )?;
         } else {
@@ -661,10 +678,14 @@ impl Services {
                     if container.is_none_or(|c| c.status != "running") {
                         let cid = match container {
                             Some(c) => c.cid.clone(),
-                            None => item.provision(&item.ensure_image()?, false)?,
+                            None => item.provision(
+                                &self.engine,
+                                &item.ensure_image(&self.engine)?,
+                                false,
+                            )?,
                         };
                         run(
-                            docker().args(["start", &cid]),
+                            docker(&self.engine).args(["start", &cid]),
                             "Cannot start service. Check its reserved ports.",
                         )?;
                     }
@@ -674,18 +695,21 @@ impl Services {
                     ensure!(!item.archived, "Already archived");
                     if let Some(c) = container {
                         if c.status == "running" || c.status == "starting" {
-                            run(docker().args(["stop", &c.cid]), "Failed to stop service")?;
+                            run(
+                                docker(&self.engine).args(["stop", &c.cid]),
+                                "Failed to stop service",
+                            )?;
                         }
                         if op == "remove" {
                             run(
-                                docker().args(["rm", &c.cid]),
+                                docker(&self.engine).args(["rm", &c.cid]),
                                 "Failed to remove service container",
                             )?;
                         }
                     }
                     if op == "remove" {
                         if let Ok(label) = run(
-                            docker().args([
+                            docker(&self.engine).args([
                                 "network",
                                 "inspect",
                                 "-f",
@@ -696,7 +720,7 @@ impl Services {
                         ) {
                             if label == item.id {
                                 let _ = run(
-                                    docker().args(["network", "rm", &item.network()]),
+                                    docker(&self.engine).args(["network", "rm", &item.network()]),
                                     "Network in use",
                                 );
                             }
@@ -712,7 +736,7 @@ impl Services {
             }
             self.store(&items)?;
         }
-        self.update(&items, &inventory()?);
+        self.update(&items, &inventory(&self.engine)?);
         Ok(json!({}))
     }
 }

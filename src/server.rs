@@ -20,7 +20,7 @@ use tokio::{
 };
 
 type Shared = Arc<Mutex<State>>;
-type Reply = Response<UnsyncBoxBody<Bytes, hyper::Error>>;
+pub(super) type Reply = Response<UnsyncBoxBody<Bytes, hyper::Error>>;
 fn reply(status: u16, mime: &str, data: impl Into<Bytes>) -> Reply {
     Response::builder()
         .status(status)
@@ -99,7 +99,8 @@ async fn admin(req: Request<Incoming>, s: Shared, port: u16) -> Result<Reply> {
             "/services.css" => {
                 return Ok(reply(200, "text/css", include_str!("../ui/services.css")))
             }
-            "/api/services" => ("services/list", json!({})),
+            "/api/services" => ("services/list", json!({"details":true})),
+            "/api/engine" => ("engine", json!({})),
             "/traffic.js" => {
                 return Ok(reply(
                     200,
@@ -133,11 +134,36 @@ async fn admin(req: Request<Incoming>, s: Shared, port: u16) -> Result<Reply> {
             req.method() == "POST" && req.headers().get("X-BranchQuay").is_some_and(|v| v == "1"),
             "Missing request header"
         );
+        if path == "/v1/traces" {
+            ensure!(
+                req.headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v
+                        .split(';')
+                        .next()
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json")))
+                    && !req.headers().contains_key("content-encoding"),
+                "Expected uncompressed OTLP JSON"
+            );
+        }
         let bytes = Limited::new(req.into_body(), 65536)
             .collect()
             .await
             .map_err(|_| anyhow::anyhow!("Invalid request body"))?
             .to_bytes();
+        if path == "/v1/traces" {
+            let batch = serde_json::from_slice(&bytes)?;
+            let response = with(s, move |state| {
+                let traces = state.traces.as_mut().context("OTLP collection disabled")?;
+                let response = traces.accept(&batch)?;
+                state.trace_revision = state.trace_revision.wrapping_add(1);
+                state.changes.send_modify(|n| *n = n.wrapping_add(1));
+                Ok(response)
+            })
+            .await?;
+            return Ok(reply(200, "application/json", response.to_string()));
+        }
         (
             path.strip_prefix("/api/").context("Unknown path")?,
             serde_json::from_slice(&bytes)?,
@@ -194,14 +220,15 @@ async fn proxy(mut req: Request<Incoming>, s: Shared, port: u16) -> Result<Reply
         Some(uri.host()?.to_ascii_lowercase())
     });
     let browser = req.headers().contains_key("sec-fetch-mode");
-    let (id, from, traffic) = with(s.clone(), move |st| {
-        let id = st
+    let document = crate::openapi::candidate(&req);
+    let (id, from, traffic, document) = with(s.clone(), move |st| {
+        let project = st
             .projects
             .iter()
             .find(|p| p.worker_of.is_none() && p.domain == host)
-            .context("Unknown site")?
-            .id
-            .clone();
+            .context("Unknown site")?;
+        let id = project.id.clone();
+        let document = document.then(|| format!("{}:{port}", project.domain));
         let source = st
             .projects
             .iter()
@@ -219,21 +246,25 @@ async fn proxy(mut req: Request<Incoming>, s: Shared, port: u16) -> Result<Reply
             }
         });
         *st.hits.entry(id.clone()).or_default() += 1;
-        Ok((id, from, st.traffic.clone()))
+        Ok((id, from, st.traffic.clone(), document))
     })
     .await?;
     let trace = traffic.begin(from, id.clone(), &req);
-    let upstream = with(s, move |st| {
-        let p = st.project(&id)?;
-        ensure!(p.runtime != "external" || p.port != 0, "No local port");
-        let target = st.start(&id)?;
+    let upstream = tokio::task::spawn_blocking(move || {
+        let tls = {
+            let st = s.lock().unwrap();
+            let p = st.project(&id)?;
+            ensure!(p.runtime != "external" || p.port != 0, "No local port");
+            st.tls.is_some()
+        };
+        let target = start(&s, &id)?;
         ensure!(
             target != port && target != port - 1 && target > 0,
             "Invalid upstream port"
         );
-        Ok((target, st.tls.is_some()))
+        Ok((target, tls))
     })
-    .await;
+    .await?;
     let (target, tls) = match upstream {
         Ok(values) => values,
         Err(error) => {
@@ -241,8 +272,14 @@ async fn proxy(mut req: Request<Incoming>, s: Shared, port: u16) -> Result<Reply
             return Err(error);
         }
     };
+    if document.is_some() {
+        crate::openapi::prepare(req.headers_mut());
+    }
     match forward(req, target, tls, &trace).await {
-        Ok(response) => Ok(trace.response(response)),
+        Ok(response) => match document {
+            Some(authority) => crate::openapi::respond(response, trace, &authority, tls).await,
+            None => Ok(trace.response(response)),
+        },
         Err(error) => {
             trace.fail(502, "Upstream connection failed");
             Err(error)
@@ -360,13 +397,218 @@ pub async fn serve_ready(
     serve_inner(port, https, shutdown, Some(ready), None).await
 }
 
-fn dispatch(shared: &Shared, op: &str, input: serde_json::Value) -> Result<serde_json::Value> {
-    if let Some(action) = op.strip_prefix("services/") {
-        let (services, changes) = {
-            let state = shared.lock().unwrap();
-            (state.services.clone(), state.changes.clone())
+pub(super) fn start(shared: &Shared, id: &str) -> Result<u16> {
+    let gate = {
+        let mut st = shared.lock().unwrap();
+        if let Some(port) = st.ready_port(id)? {
+            return Ok(port);
+        }
+        st.launch_lock.clone()
+    };
+    // Only cold starts queue. A build must not hold the state lock needed by active requests.
+    let _guard = gate.lock().unwrap();
+    let (plan, engine, closing, scheme, port, ca) = {
+        let mut st = shared.lock().unwrap();
+        if let Some(port) = st.ready_port(id)? {
+            return Ok(port);
+        }
+        let plan = st.plan(id)?;
+        ensure!(
+            !st.closing.load(std::sync::atomic::Ordering::Relaxed),
+            "Engine is shutting down"
+        );
+        for p in &plan {
+            ensure!(
+                p.definition == crate::discover::definition_digest(p),
+                "Launch definition changed. Refresh and review the project."
+            );
+        }
+        for p in &plan {
+            st.manager.clear_exited(&p.id)?;
+        }
+        for p in &plan {
+            st.starting.insert(p.id.clone());
+            st.failures.remove(&p.id);
+            st.failed_logs.remove(&p.id);
+        }
+        st.changes.send_modify(|n| *n = n.wrapping_add(1));
+        (
+            plan,
+            st.engine.current.clone(),
+            st.closing.clone(),
+            if st.tls.is_some() { "https" } else { "http" },
+            st.port,
+            st.tls.as_ref().map(|_| st.dir.join("ca.pem")),
+        )
+    };
+    let mut pending = crate::runtime::Manager::default();
+    let mut current = id;
+    let result = (|| {
+        let mut target = 0;
+        for p in &plan {
+            current = &p.id;
+            let existing = shared.lock().unwrap().manager.port(&p.id);
+            if let Some(port) = existing {
+                target = port;
+                continue;
+            }
+            let url = format!("{scheme}://{}:{port}", p.domain);
+            let launch = crate::containers::Launch {
+                engine: &engine,
+                closing: &closing,
+                url: &url,
+                ca: ca.as_deref(),
+            };
+            target = pending.start(p, &launch)?;
+            pending.wait_ready(p, &closing)?;
+        }
+        let mut st = shared.lock().unwrap();
+        ensure!(
+            !closing.load(std::sync::atomic::Ordering::Relaxed),
+            "Engine is shutting down"
+        );
+        for p in &plan {
+            ensure!(
+                st.trusted(p) && st.project(&p.id)?.fingerprint() == p.fingerprint(),
+                "Project changed during startup. Review it again."
+            );
+        }
+        st.manager.adopt(&mut pending);
+        for p in &plan {
+            st.used.insert(p.id.clone(), std::time::Instant::now());
+        }
+        Ok(target)
+    })();
+    let log = if result.is_err() {
+        pending.logs(current)
+    } else {
+        String::new()
+    };
+    let mut st = shared.lock().unwrap();
+    if !log.is_empty() {
+        st.failed_logs.insert(current.to_owned(), log);
+    }
+    for p in &plan {
+        st.starting.remove(&p.id);
+    }
+    if let Err(err) = &result {
+        let message = format!("{err:#}");
+        if st.projects.iter().any(|p| p.id == current) {
+            st.failures.insert(current.to_owned(), message.clone());
+        }
+        if st.projects.iter().any(|p| p.id == id) {
+            st.failures.insert(id.into(), message);
+        }
+    }
+    st.changes.send_modify(|n| *n = n.wrapping_add(1));
+    result
+}
+
+fn stop(shared: &Shared, op: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+    let id = input["id"].as_str().context("Missing project")?.to_owned();
+    let gate = shared.lock().unwrap().launch_lock.clone();
+    let _guard = gate.lock().unwrap();
+    let mut pending = {
+        let mut state = shared.lock().unwrap();
+        let p = state.project(&id)?;
+        ensure!(!state.busy(&id), "Stop dependent services first");
+        // Supabase ownership can transfer to another entry in the same manager.
+        let detached = if p.runtime == "supabase" {
+            None
+        } else {
+            state.manager.detach(&id)
         };
-        let result = services.handle(action, input);
+        state.changes.send_modify(|n| *n = n.wrapping_add(1));
+        let Some(pending) = detached else {
+            return state.action(op, input);
+        };
+        state.stopping = Some(id.clone());
+        pending
+    };
+    let result = pending.stop(&id);
+    let mut st = shared.lock().unwrap();
+    st.stopping = None;
+    st.changes.send_modify(|n| *n = n.wrapping_add(1));
+    if let Err(e) = result {
+        st.manager.adopt(&mut pending);
+        return Err(e);
+    }
+    st.used.remove(&id);
+    if op == "revoke" && st.projects.iter().any(|p| p.id == id) {
+        return st.action(op, input);
+    }
+    Ok(json!({}))
+}
+
+fn dispatch(shared: &Shared, op: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+    if matches!(op, "stop" | "revoke") {
+        return stop(shared, op, input);
+    }
+    if op == "start" {
+        return Ok(json!({"port":start(shared,input["id"].as_str().context("Missing project")?)?}));
+    }
+    if op == "engine" {
+        let (current, mut info) = {
+            let state = shared.lock().unwrap();
+            (state.engine.current.clone(), state.engine.describe())
+        };
+        let limits = current.limits();
+        info["connected"] = json!(limits.is_some());
+        info["limits"] = json!(limits);
+        return Ok(info);
+    }
+    if op == "engine/select" {
+        let id = input["id"].as_str().context("Missing engine")?;
+        let choice = (id != "auto").then(|| id.to_owned());
+        let catalog = crate::engine::Catalog::discover(choice.as_deref());
+        let services = {
+            let mut state = shared.lock().unwrap();
+            state.select_engine(choice, catalog)?;
+            state.changes.send_modify(|n| *n = n.wrapping_add(1));
+            state.services.clone()
+        };
+        services.reopen();
+        return Ok(json!({}));
+    }
+    if op == "engine/start" {
+        let (engine, services, closing) = {
+            let state = shared.lock().unwrap();
+            (
+                state.engine.current.clone(),
+                state.services.clone(),
+                state.closing.clone(),
+            )
+        };
+        engine.start(&input, &closing)?;
+        services.reopen();
+        shared
+            .lock()
+            .unwrap()
+            .changes
+            .send_modify(|n| *n = n.wrapping_add(1));
+        return Ok(json!({}));
+    }
+    if let Some(action) = op.strip_prefix("services/") {
+        let (services, changes, engine) = {
+            let state = shared.lock().unwrap();
+            (
+                state.services.clone(),
+                state.changes.clone(),
+                (action == "list").then(|| (state.engine.describe(), state.engine.current.clone())),
+            )
+        };
+        let details = input["details"] == true;
+        let mut result = services.handle(action, input);
+        if let (Some((mut engine, current)), Ok(data)) = (engine, &mut result) {
+            if details {
+                if data["docker"] == true {
+                    engine["limits"] = json!(current.limits());
+                }
+                let fresh = crate::engine::Catalog::discover(Some(&current.id));
+                engine["options"] = fresh.describe()["options"].take();
+            }
+            data["engine"] = engine;
+        }
         if !matches!(action, "list" | "credentials" | "logs") {
             changes.send_modify(|n| *n = n.wrapping_add(1));
         }
@@ -386,6 +628,21 @@ pub struct Desktop {
     changes: tokio::sync::watch::Sender<u64>,
 }
 impl Desktop {
+    pub fn snapshot(&self) -> (serde_json::Value, crate::DisplayedRequests) {
+        let mut state = self.shared.lock().unwrap();
+        let (events, displayed) = state.traffic.displayed();
+        (state.state_with_events(events), displayed)
+    }
+
+    pub fn set_otlp(&self, enabled: bool) {
+        let mut state = self.shared.lock().unwrap();
+        if state.traces.is_some() != enabled {
+            state.traces = enabled.then(crate::otlp::Traces::default);
+            state.trace_revision = state.trace_revision.wrapping_add(1);
+            state.changes.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
     pub fn set_history_limit(&self, limit: usize) {
         self.shared.lock().unwrap().traffic.set_limit(limit);
     }
@@ -393,7 +650,7 @@ impl Desktop {
     pub fn overview(&self) -> serde_json::Value {
         let mut state = self.shared.lock().unwrap();
         let projects = state.project_list(false);
-        json!({"projects":projects,"roots":state.config.roots,"idle_minutes":state.config.idle_minutes,"https":state.tls.is_some()})
+        json!({"projects":projects,"roots":state.config.roots,"idle_minutes":state.config.idle_minutes,"otlp":state.traces.is_some(),"https":state.tls.is_some()})
     }
     pub fn request(&self, op: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         dispatch(&self.shared, op, input)
@@ -481,6 +738,11 @@ async fn serve_inner(
             }
         }
     }
+    shared
+        .lock()
+        .unwrap()
+        .closing
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = stop.send(());
     monitor.await?;
     with(shared, |st| {
@@ -493,6 +755,22 @@ async fn serve_inner(
 #[cfg(test)]
 mod desktop_tests {
     use super::*;
+
+    #[test]
+    fn snapshot_matches_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = State::open(dir.path().into(), 47100, None)?;
+        let desktop = Desktop {
+            changes: state.changes.clone(),
+            shared: Arc::new(Mutex::new(state)),
+        };
+        let (snapshot, displayed) = desktop.snapshot();
+        assert_eq!(snapshot, desktop.request("state", json!({}))?);
+        assert!(displayed.detail(1).is_none());
+        fn send_sync<T: Send + Sync>() {}
+        send_sync::<crate::DisplayedRequests>();
+        Ok(())
+    }
 
     #[test]
     fn project_overview_ignores_traffic_and_request_counters() -> Result<()> {

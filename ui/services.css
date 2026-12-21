@@ -30,6 +30,16 @@
   gap: 8px;
   flex-wrap: wrap;
 }
+#services-view .engine-panel {
+  padding: 14px 16px;
+  margin-bottom: 18px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+#services-view .engine-panel select {
+  max-width: 220px;
+}
 #services-view .services-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));

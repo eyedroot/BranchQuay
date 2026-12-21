@@ -1,7 +1,8 @@
 use super::{byte_size, endpoint, items, name, string, tcp};
 use crate::{State, design::*};
-use rune::{El, ScrollSpec, TextStyle, col, row, text};
+use rune::{El, ScrollSpec, TextEdit, TextStyle, col, text};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use url::Url;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,6 +13,46 @@ pub(super) enum Tab {
     Cookies,
     Request,
     Response,
+    Query,
+    Timing,
+    Related,
+    Compare,
+}
+
+#[derive(Default)]
+pub(super) struct BodyView {
+    raw: bool,
+    search: TextEdit,
+    expanded: BTreeSet<String>,
+    parsed: Option<Value>,
+}
+
+impl BodyView {
+    pub(super) fn update(&mut self, detail: &Value, tab: Tab) {
+        *self = Self::default();
+        let Some(raw) = formatted_body(tab, detail) else {
+            return;
+        };
+        self.parsed = serde_json::from_str(raw).ok();
+        if let Some(value) = &self.parsed {
+            self.expanded.insert("$".into());
+            for _ in 0..2 {
+                for row in json_rows(value, &self.expanded, "") {
+                    if row.container && row.path.len() <= 512 {
+                        self.expanded.insert(row.path);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn body_search(s: &mut State) -> &mut TextEdit {
+    &mut s.traffic.body_view.search
+}
+
+fn can_pin(detail: &Value) -> bool {
+    !tcp(detail) && detail["complete"] == true && detail["id"].as_u64().is_some()
 }
 
 fn route(snapshot: &Value, event: &Value) -> Option<Url> {
@@ -55,7 +96,7 @@ fn wrap(value: impl Into<String>, p: Palette) -> El {
         .min_w(0.)
 }
 fn fact(key: &str, value: impl Into<String>, p: Palette) -> El {
-    row()
+    rune::row()
         .w_full()
         .gap(7.)
         .child(bold(key, 11.5, p.muted).w(82.).wrap_anywhere())
@@ -142,28 +183,253 @@ fn tcp_details(s: &State, d: &Value, p: Palette) -> El {
     .child(fact(s.tr("Time", "시각", "時刻"), s.traffic.clock(d), p))
 }
 
-fn formatted_body(tab: Tab, detail: &Value) -> Option<String> {
+pub(super) fn formatted_body(tab: Tab, detail: &Value) -> Option<&str> {
     let key = match tab {
         Tab::Request => "request_body",
         Tab::Response => "response_body",
         _ => return None,
     };
-    let raw = detail[key].as_str()?;
-    Some(
-        serde_json::from_str::<Value>(raw)
-            .ok()
-            .and_then(|v| serde_json::to_string_pretty(&v).ok())
-            .unwrap_or_else(|| raw.into()),
+    detail[key].as_str()
+}
+
+const MAX_JSON_ROWS: usize = 200;
+const MAX_JSON_DEPTH: usize = 32;
+
+struct JsonRow {
+    path: String,
+    pointer: String,
+    value: String,
+    container: bool,
+    expanded: bool,
+}
+
+fn json_rows(value: &Value, expanded: &BTreeSet<String>, needle: &str) -> Vec<JsonRow> {
+    fn visit(
+        value: &Value,
+        (path, pointer): (String, String),
+        depth: usize,
+        expanded: &BTreeSet<String>,
+        needle: &str,
+        rows: &mut Vec<JsonRow>,
+        visited: &mut usize,
+    ) {
+        if rows.len() >= MAX_JSON_ROWS
+            || *visited >= 512
+            || depth > MAX_JSON_DEPTH
+            || path.len() > 1024
+        {
+            return;
+        }
+        *visited += 1;
+        let container = value.is_array() || value.is_object();
+        let opened = expanded.contains(&path);
+        let full_value = (!container).then(|| value.to_string());
+        let display = match value {
+            Value::Array(v) => format!("[{}]", v.len()),
+            Value::Object(v) => format!("{{{}}}", v.len()),
+            _ => full_value.as_ref().unwrap().chars().take(256).collect(),
+        };
+        if needle.is_empty()
+            || path.to_lowercase().contains(needle)
+            || full_value
+                .as_deref()
+                .unwrap_or(&display)
+                .to_lowercase()
+                .contains(needle)
+        {
+            rows.push(JsonRow {
+                path: path.clone(),
+                pointer: pointer.clone(),
+                value: display,
+                container,
+                expanded: opened,
+            });
+        }
+        if container && (opened || !needle.is_empty()) && depth < MAX_JSON_DEPTH {
+            match value {
+                Value::Array(values) => {
+                    for (i, child) in values.iter().enumerate() {
+                        if rows.len() >= MAX_JSON_ROWS || *visited >= 512 {
+                            break;
+                        }
+                        visit(
+                            child,
+                            (format!("{path}[{i}]"), format!("{pointer}/{i}")),
+                            depth + 1,
+                            expanded,
+                            needle,
+                            rows,
+                            visited,
+                        );
+                    }
+                }
+                Value::Object(values) => {
+                    for (key, child) in values {
+                        if rows.len() >= MAX_JSON_ROWS || *visited >= 512 {
+                            break;
+                        }
+                        visit(
+                            child,
+                            (
+                                format!(
+                                    "{path}[{}]",
+                                    serde_json::to_string(key).unwrap_or_default()
+                                ),
+                                format!("{pointer}/{}", key.replace('~', "~0").replace('/', "~1")),
+                            ),
+                            depth + 1,
+                            expanded,
+                            needle,
+                            rows,
+                            visited,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    visit(
+        value,
+        ("$".into(), String::new()),
+        0,
+        expanded,
+        &needle.to_lowercase(),
+        &mut rows,
+        &mut 0,
+    );
+    rows
+}
+
+fn related<'a>(detail: &Value, snapshot: &'a Value) -> Vec<&'a Value> {
+    let Some(at) = detail["at"].as_u64() else {
+        return vec![];
+    };
+    let Some(path) = detail["path"].as_str() else {
+        return vec![];
+    };
+    items(snapshot, "events")
+        .iter()
+        .filter(|event| {
+            event["id"] != detail["id"]
+                && event["id"].as_u64().is_some()
+                && event["to"] == detail["to"]
+                && event["method"] == detail["method"]
+                && event["path"].as_str() == Some(path)
+                && event["at"]
+                    .as_u64()
+                    .is_some_and(|time| time.abs_diff(at) <= 60_000)
+        })
+        .take(20)
+        .collect()
+}
+
+fn body_view(s: &State, raw: &str, p: Palette) -> El {
+    let mut view = col().key("body-view").gap(6.);
+    let Some(parsed) = s.traffic.body_view.parsed.as_ref() else {
+        return view.child(wrap(raw, p).key("body-raw"));
+    };
+    let state = &s.traffic.body_view;
+    view = view.child(control_row().gap(5.).scroll_x().child(button(
+        "body-mode",
+        if state.raw {
+            s.tr("JSON", "JSON", "JSON")
+        } else {
+            s.tr("Raw", "원문", "Raw")
+        },
+        p,
+        |s| s.traffic.body_view.raw = !s.traffic.body_view.raw,
+    )));
+    if state.raw {
+        return view.child(wrap(raw, p).key("body-raw"));
+    }
+    view = view.child(
+        field(
+            "body-search",
+            &state.search,
+            s.tr(
+                "Search paths and values",
+                "경로와 값 검색",
+                "パスと値を検索",
+            ),
+            p,
+            body_search,
+        )
+        .key("body-search-control"),
+    );
+    let rows = json_rows(parsed, &state.expanded, state.search.text.trim());
+    for (i, item) in rows.into_iter().enumerate() {
+        let path = item.path.clone();
+        let copy_path = item.path.clone();
+        let pointer = item.pointer.clone();
+        let mut line = control_row().key(format!("body-row-{i}")).gap(4.);
+        if item.container {
+            line = line.child(button(
+                format!("json-toggle-{i}"),
+                if item.expanded { "−" } else { "+" },
+                p,
+                move |s| {
+                    if !s.traffic.body_view.expanded.remove(&path) {
+                        s.traffic.body_view.expanded.insert(path.clone());
+                    }
+                },
+            ));
+        }
+        line = line
+            .child(wrap(format!("{}: {}", item.path, item.value), p).grow(1.))
+            .child(button(
+                format!("json-path-{i}"),
+                s.tr("Path", "경로", "パス"),
+                p,
+                move |s| s.copy(&copy_path),
+            ));
+        line = line.child(button(
+            format!("json-value-{i}"),
+            s.tr("Value", "값", "値"),
+            p,
+            move |s| {
+                let value = s
+                    .traffic
+                    .body_view
+                    .parsed
+                    .as_ref()
+                    .and_then(|root| root.pointer(&pointer))
+                    .map(Value::to_string);
+                if let Some(value) = value {
+                    s.copy(&value);
+                }
+            },
+        ));
+
+        view = view.child(line);
+    }
+    view.child(
+        label(
+            s.tr(
+                "Search covers up to 512 values; up to 200 rows and 32 levels are shown.",
+                "최대 512개 값을 검색하며 200행과 32단계까지 표시합니다.",
+                "最大512個の値を検索し、200行、32階層まで表示します。",
+            ),
+            11.,
+            p.muted,
+        )
+        .wrap(),
     )
 }
 
-fn http_details(s: &State, d: &Value, p: Palette, body: Option<&str>) -> El {
+fn http_details(s: &State, d: &Value, p: Palette, body: Option<&str>, width: f32) -> El {
     let mut list = col().gap(8.);
     match s.traffic.tab {
         Tab::Overview => {
             let pending = s.tr("Pending", "진행 중", "処理中");
             if let Some(url) = route(&s.snapshot, d) {
-                list = list.child(fact("URL", url.as_str(), p));
+                list = list.child(
+                    col()
+                        .gap(3.)
+                        .child(bold("URL", 11.5, p.muted))
+                        .child(wrap(url.as_str(), p)),
+                );
             } else {
                 list = list.child(fact(s.tr("Path", "경로", "パス"), string(d, "path"), p));
             }
@@ -247,6 +513,59 @@ fn http_details(s: &State, d: &Value, p: Palette, body: Option<&str>) -> El {
                 p,
             );
         }
+        Tab::Compare => return super::comparison::view(s, d, p),
+        Tab::Query => {
+            list = pairs(
+                list,
+                s.tr("Query parameters", "쿼리 매개변수", "クエリパラメーター"),
+                items(d, "query"),
+                |_| true,
+                p,
+            );
+        }
+        Tab::Timing => {
+            let pending = s.tr("Unavailable", "정보 없음", "情報なし");
+            let wait = d["wait_ms"].as_u64();
+            let duration = d["duration_ms"].as_u64().filter(|_| d["complete"] == true);
+            list = list.child(fact(
+                s.tr("Until headers", "응답 헤더까지", "応答ヘッダーまで"),
+                wait.map(|v| format!("{v} ms"))
+                    .unwrap_or_else(|| pending.into()),
+                p,
+            ));
+            list = list.child(fact(
+                s.tr("Body transfer", "본문 전송", "本文の転送"),
+                duration
+                    .zip(wait)
+                    .map(|(total, wait)| format!("{} ms", total.saturating_sub(wait)))
+                    .unwrap_or_else(|| pending.into()),
+                p,
+            ));
+            list = list.child(super::waterfall::view(s, d, p, width));
+        }
+        Tab::Related => {
+            list = list.child(
+                label(
+                    s.tr(
+                        "Same path and nearby time; relationship is not verified.",
+                        "같은 경로와 가까운 시각의 기록입니다. 요청 간 관계는 확인되지 않았습니다.",
+                        "同じパスと近い時刻の記録です。関連性は確認されていません。",
+                    ),
+                    12.,
+                    p.muted,
+                )
+                .wrap(),
+            );
+            for event in related(d, &s.snapshot) {
+                let id = event["id"].as_u64().unwrap();
+                list = list.child(button(
+                    format!("related-{id}"),
+                    format!("{} · {}", string(event, "method"), s.traffic.clock(event)),
+                    p,
+                    move |s| s.traffic.open(id),
+                ));
+            }
+        }
         Tab::Headers | Tab::Cookies => {
             let cookies = s.traffic.tab == Tab::Cookies;
             let request = if cookies {
@@ -281,20 +600,32 @@ fn http_details(s: &State, d: &Value, p: Palette, body: Option<&str>) -> El {
             } else {
                 "response_truncated"
             };
+            let bytes = d[if request {
+                "request_bytes"
+            } else {
+                "response_bytes"
+            }]
+            .as_u64()
+            .unwrap_or(0);
+            list = list.child(fact(
+                s.tr("Transferred", "전송 크기", "転送サイズ"),
+                byte_size(bytes),
+                p,
+            ));
             if let Some(body) = body {
-                list = list.child(wrap(body, p));
+                list = list.child(body_view(s, body, p));
             } else {
                 let note = if d[truncated] == true {
                     s.tr(
-                        "Body exceeded the limit or transfer was interrupted.",
-                        "본문이 제한을 넘었거나 전송이 중단됐습니다.",
-                        "本文が上限を超えたか、転送が中断されました。",
+                        "Body exceeded the 16 KiB limit or transfer was interrupted.",
+                        "본문이 16 KiB 제한을 넘었거나 전송이 중단됐습니다.",
+                        "本文が16 KiBの上限を超えたか、転送が中断されました。",
                     )
                 } else if s.snapshot["capture"] != true {
                     s.tr(
-                        "Body capture is off.",
-                        "본문 기록이 꺼져 있습니다.",
-                        "本文の記録はオフです。",
+                        "Body capture is currently off.",
+                        "현재 본문 기록이 꺼져 있습니다.",
+                        "現在、本文の記録はオフです。",
                     )
                 } else if !request && d["complete"] != true {
                     s.tr(
@@ -330,10 +661,53 @@ pub(super) fn view(s: &State, p: Palette, w: f32) -> El {
         s.tr("Request details", "요청 상세", "リクエストの詳細")
     };
     let body = item.and_then(|d| formatted_body(s.traffic.tab, d));
-    let mut header = row()
-        .center_y()
+    let mut header = control_row()
         .gap(5.)
         .child(bold(title, 15., p.ink).min_w(0.).grow(1.));
+    if let Some(detail) = item.filter(|detail| can_pin(detail)) {
+        let pinned = s
+            .traffic
+            .pinned
+            .as_ref()
+            .is_some_and(|value| value["id"] == detail["id"]);
+        let hint = if pinned {
+            s.tr("Unpin", "고정 해제", "固定解除")
+        } else if s.traffic.pinned.is_some() {
+            s.tr("Replace pinned request", "고정 요청 교체", "固定を入れ替え")
+        } else {
+            s.tr("Pin request", "요청 고정", "リクエストを固定")
+        };
+        header = header.child(
+            tool(
+                if pinned {
+                    "unpin-request"
+                } else {
+                    "pin-request"
+                },
+                "pin",
+                hint,
+                if pinned {
+                    Palette { ink: p.accent, ..p }
+                } else {
+                    p
+                },
+                move |s| {
+                    if pinned {
+                        s.traffic.unpin();
+                    } else if let Some(detail) = s.traffic.detail.as_ref().filter(|d| can_pin(d)) {
+                        s.traffic.pinned = Some(detail.clone());
+                        if s.traffic.tab == Tab::Compare {
+                            s.traffic
+                                .comparison
+                                .update(s.traffic.pinned.as_ref(), s.traffic.detail.as_ref());
+                        }
+                    }
+                },
+            )
+            .checked(pinned)
+            .fill(if pinned { p.soft } else { p.card }),
+        );
+    }
     if !direct && let Some(command) = item.and_then(|d| curl(&s.snapshot, d)) {
         header = header.child(button(
             "copy-curl",
@@ -342,13 +716,22 @@ pub(super) fn view(s: &State, p: Palette, w: f32) -> El {
             move |s| s.copy(&command),
         ));
     }
-    if let Some(value) = body.clone() {
+    if body.is_some() {
         header = header.child(tool(
             "copy-body",
             "copy",
             s.tr("Copy body", "본문 복사", "本文をコピー"),
             p,
-            move |s| s.copy(&value),
+            |s| {
+                if let Some(raw) = s
+                    .traffic
+                    .detail
+                    .as_ref()
+                    .and_then(|d| formatted_body(s.traffic.tab, d))
+                {
+                    s.clipboard = Some(raw.to_owned());
+                }
+            },
         ));
     }
     header = header.child(tool(
@@ -365,28 +748,59 @@ pub(super) fn view(s: &State, p: Palette, w: f32) -> El {
         .gap(7.)
         .fill(p.card)
         .child(header);
+    if s.traffic.historical && item.is_some() {
+        panel = panel.child(
+            label(
+                s.tr(
+                    "No longer in history · Last available details",
+                    "기록에서 밀려난 요청입니다. 마지막으로 수집한 내용을 표시합니다.",
+                    "履歴から外れたため、最後に取得した内容を表示しています。",
+                ),
+                12.,
+                p.muted,
+            )
+            .key("retained-detail")
+            .wrap(),
+        );
+    }
     let Some(d) = item else {
         return panel.child(label(
-            s.tr("Loading…", "불러오는 중…", "読み込み中…"),
+            if s.traffic.historical {
+                s.tr(
+                    "Details unavailable",
+                    "상세 정보를 사용할 수 없습니다",
+                    "詳細を利用できません",
+                )
+            } else {
+                s.tr("Loading…", "불러오는 중…", "読み込み中…")
+            },
             13.,
             p.muted,
         ));
     };
     if !direct {
-        let mut tabs = row().gap(1.).h(31.).center_y().scroll_x();
+        let mut tabs = control_row()
+            .key("inspector-tabs")
+            .gap(1.)
+            .h(31.)
+            .scroll_x();
         for (i, (tab, title)) in [
             (Tab::Overview, s.tr("Overview", "개요", "概要")),
             (Tab::Headers, s.tr("Headers", "헤더", "ヘッダー")),
             (Tab::Cookies, s.tr("Cookies", "쿠키", "Cookie")),
             (Tab::Request, s.tr("Request", "요청", "リクエスト")),
             (Tab::Response, s.tr("Response", "응답", "レスポンス")),
+            (Tab::Query, s.tr("Query", "쿼리", "クエリ")),
+            (Tab::Timing, s.tr("Timing", "시간", "時間")),
+            (Tab::Related, s.tr("Related", "참고 기록", "参考記録")),
+            (Tab::Compare, s.tr("Compare", "비교", "比較")),
         ]
         .into_iter()
         .enumerate()
         {
             let selected = tab == s.traffic.tab;
             tabs = tabs.child(
-                row()
+                control_row()
                     .key(format!("inspector-tab-{i}"))
                     .role("button")
                     .label(title)
@@ -400,6 +814,18 @@ pub(super) fn view(s: &State, p: Palette, w: f32) -> El {
                     .hover(p.hover)
                     .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                         tx.instant();
+                        if s.traffic.tab != tab {
+                            if tab == Tab::Compare {
+                                s.traffic
+                                    .comparison
+                                    .update(s.traffic.pinned.as_ref(), s.traffic.detail.as_ref());
+                            } else {
+                                s.traffic.comparison = Default::default();
+                            }
+                            if let Some(detail) = &s.traffic.detail {
+                                s.traffic.body_view.update(detail, tab);
+                            }
+                        }
                         s.traffic.tab = tab
                     })
                     .child(bold(title, 11.5, if selected { p.accent } else { p.muted })),
@@ -410,7 +836,7 @@ pub(super) fn view(s: &State, p: Palette, w: f32) -> El {
     let content = if direct {
         tcp_details(s, d, p)
     } else {
-        http_details(s, d, p, body.as_deref())
+        http_details(s, d, p, body, w)
     };
     panel.child(
         content
@@ -438,5 +864,96 @@ mod tests {
             data["path"] = json!(path);
             assert!(curl(&snapshot, &data).is_none());
         }
+    }
+    #[test]
+    fn json_tree_expands_searches_and_limits_rows() {
+        let value = json!({"items": [1, 2], "secret": "[redacted]"});
+        let mut expanded = BTreeSet::new();
+        assert_eq!(json_rows(&value, &expanded, "").len(), 1);
+        expanded.insert("$".into());
+        let rows = json_rows(&value, &expanded, "");
+        assert!(
+            rows.iter()
+                .any(|row| row.path == "$[\"items\"]" && row.container)
+        );
+        let found = json_rows(&value, &BTreeSet::new(), "redacted");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].value, "\"[redacted]\"");
+        let many = Value::Array((0..1000).map(|v| json!(v)).collect());
+        assert_eq!(json_rows(&many, &expanded, "").len(), MAX_JSON_ROWS);
+        assert!(json_rows(&many, &expanded, "not found").is_empty());
+        let nested = format!(
+            "{}\"{}\"{}",
+            "[".repeat(100),
+            "x".repeat(16_000),
+            "]".repeat(100)
+        );
+        let deep: Value = serde_json::from_str(&nested).unwrap();
+        assert!(json_rows(&deep, &BTreeSet::new(), "x").is_empty());
+        let special = json!({"a/b~c": 7});
+        let row = json_rows(&special, &expanded, "7").pop().unwrap();
+        assert_eq!(special.pointer(&row.pointer), Some(&json!(7)));
+    }
+
+    #[test]
+    fn related_events_require_path_and_nearby_time() {
+        let detail = json!({"id":1,"path":"/orders","at":100_000});
+        let snapshot = json!({"events":[
+            {"id":1,"path":"/orders","at":100_000},
+            {"id":2,"path":"/orders","at":160_000},
+            {"id":3,"path":"/orders","at":160_001},
+            {"id":4,"path":"/other","at":100_000},
+            {"id":5,"path":"/orders"}
+        ]});
+        let matches = related(&detail, &snapshot);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["id"], 2);
+    }
+
+    #[test]
+    fn a_late_span_preserves_response_search_and_expansion() {
+        let mut traffic = super::super::Traffic::default();
+        traffic.open(1);
+        traffic.tab = Tab::Response;
+        let mut detail = json!({"id":1,"complete":true,"response_body":"{\"result\":true}"});
+        assert!(traffic.receive(1, detail.clone()));
+        traffic.body_view.search = TextEdit::new("result");
+        traffic.body_view.expanded.clear();
+        detail["spans"] = json!([{"kind":"db"}]);
+        assert!(traffic.receive(1, detail));
+        assert_eq!(traffic.body_view.search.text, "result");
+        assert!(traffic.body_view.expanded.is_empty());
+    }
+
+    #[test]
+    fn body_tabs_preserve_raw_captured_content() {
+        let detail = json!({"request_body":"{\"a\":1}","response_body":"[1]"});
+        assert_eq!(formatted_body(Tab::Request, &detail), Some("{\"a\":1}"));
+        assert_eq!(formatted_body(Tab::Response, &detail), Some("[1]"));
+        assert_eq!(formatted_body(Tab::Headers, &detail), None);
+    }
+    #[test]
+    fn body_state_opens_first_level_and_resets_between_tabs() {
+        let mut state = BodyView::default();
+        let detail = json!({"request_body":"{\"items\":[\"demo-product\",\"widgets\"]}","response_body":"{\"result\":true}"});
+        state.update(&detail, Tab::Overview);
+        state.update(&detail, Tab::Request);
+        let rows = json_rows(state.parsed.as_ref().unwrap(), &state.expanded, "");
+        assert!(rows.iter().any(|row| row.value.contains("demo-product")));
+        assert!(rows.iter().any(|row| row.value.contains("widgets")));
+        state.search = TextEdit::new("demo");
+        state.raw = true;
+        state.update(&detail, Tab::Response);
+        assert!(state.search.text.is_empty());
+        assert!(!state.raw);
+        assert!(state.expanded.contains("$"));
+        assert!(!state.expanded.contains("$[\"items\"]"));
+    }
+    #[test]
+    fn only_completed_identified_http_requests_can_be_pinned() {
+        assert!(can_pin(&json!({"id":1,"complete":true})));
+        assert!(!can_pin(&json!({"id":1,"complete":false})));
+        assert!(!can_pin(&json!({"id":1,"complete":true,"kind":"tcp"})));
+        assert!(!can_pin(&json!({"complete":true})));
     }
 }

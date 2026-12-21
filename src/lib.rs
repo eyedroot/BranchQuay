@@ -1,8 +1,15 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod client;
+mod containers;
 mod discover;
+mod engine;
+pub mod import;
 mod instances;
 mod monitor;
+mod node;
+mod openapi;
+mod otlp;
+mod php_image;
 mod runtime;
 mod server;
 mod sockets;
@@ -19,6 +26,7 @@ use std::{
     path::PathBuf,
     time::Instant,
 };
+pub use traffic::DisplayedRequests;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Root {
@@ -34,6 +42,18 @@ pub struct Project {
     pub branch: String,
     pub domain: String,
     pub runtime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_build: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_path: Option<String>,
+    #[serde(skip)]
+    pub runtime_options: Vec<String>,
+    #[serde(skip)]
+    definition: Option<String>,
     pub command: Vec<String>,
     pub port: u16,
     pub cloud_ref: Option<String>,
@@ -46,10 +66,25 @@ pub struct Project {
     pub worktree_group: Option<String>,
     #[serde(skip)]
     pub linked_roots: Vec<PathBuf>,
+    #[serde(skip)]
+    pub repository_path: Option<PathBuf>,
+    #[serde(skip)]
+    pub checkout_path: Option<PathBuf>,
 }
 impl Project {
     fn fingerprint(&self) -> String {
-        format!("{:x}", Sha256::digest(serde_json::to_vec(self).unwrap()))
+        let mut hash = Sha256::new();
+        hash.update(serde_json::to_vec(self).unwrap());
+        if let Some(definition) = &self.definition {
+            hash.update(definition);
+        }
+        format!("{:x}", hash.finalize())
+    }
+    fn uses_engine(&self) -> bool {
+        matches!(
+            self.runtime.as_str(),
+            "docker" | "docker-php" | "docker-php-mix" | "compose" | "supabase"
+        )
     }
 }
 #[derive(Default, Serialize, Deserialize, Clone)]
@@ -57,6 +92,9 @@ impl Project {
 struct Config {
     roots: Vec<Root>,
     trusted: BTreeMap<String, String>,
+    engine: Option<String>,
+    primary_engine: Option<String>,
+    runtimes: BTreeMap<String, String>,
     idle_minutes: Option<u64>,
     idle_overrides: BTreeMap<String, u64>,
 }
@@ -66,10 +104,20 @@ struct State {
     config: Config,
     projects: Vec<Project>,
     manager: runtime::Manager,
+    engine: engine::Catalog,
+    starting: HashSet<String>,
+    stopping: Option<String>,
+    failures: HashMap<String, String>,
+    failed_logs: HashMap<String, String>,
+    launch_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    closing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     services: std::sync::Arc<instances::Services>,
     hits: HashMap<String, u64>,
     used: HashMap<String, Instant>,
     traffic: traffic::Traffic,
+    history_epoch: u64,
+    traces: Option<otlp::Traces>,
+    trace_revision: u64,
     tracking: Value,
     containers: Vec<sockets::Endpoint>,
     port: u16,
@@ -91,6 +139,64 @@ pub fn home() -> Result<PathBuf> {
     Ok(path)
 }
 impl State {
+    fn services_for(
+        dir: &std::path::Path,
+        config: &Config,
+        engine: &engine::Engine,
+    ) -> Result<std::sync::Arc<instances::Services>> {
+        let key = engine.key();
+        let folder = if config.primary_engine.as_ref().is_none_or(|k| k == &key) {
+            dir.to_path_buf()
+        } else {
+            let folder = dir.join("engines").join(key);
+            fs::create_dir_all(&folder)?;
+            folder
+        };
+        Ok(std::sync::Arc::new(instances::Services::with_engine(
+            folder,
+            engine.clone(),
+        )))
+    }
+
+    fn select_engine(&mut self, choice: Option<String>, catalog: engine::Catalog) -> Result<()> {
+        ensure!(catalog.known(), "Unknown local Docker engine");
+        let mut config = self.config.clone();
+        config.engine = choice;
+        if self.engine.current != catalog.current {
+            ensure!(
+                self.starting.is_empty()
+                    && self.stopping.is_none()
+                    && self.manager.scopes().is_empty()
+                    && self.services.scopes().is_empty(),
+                "Stop Docker projects and services before switching engines"
+            );
+            ensure!(
+                std::sync::Arc::strong_count(&self.services) == 1,
+                "Another service operation is in progress"
+            );
+            let services = Self::services_for(&self.dir, &config, &catalog.current)?;
+            for project in self.projects.iter().filter(|p| p.uses_engine()) {
+                config.trusted.remove(&project.id);
+            }
+            self.save(config)?;
+            self.services = services;
+            self.containers.clear();
+            self.tracking = json!({"status":"starting","message":""});
+        } else {
+            self.save(config)?;
+        }
+        self.engine = catalog;
+        Ok(())
+    }
+
+    fn authorization(&self, p: &Project) -> String {
+        if p.uses_engine() {
+            format!("{}-{}", p.fingerprint(), self.engine.current.key())
+        } else {
+            p.fingerprint()
+        }
+    }
+
     fn open(dir: PathBuf, port: u16, tls: Option<tls::Certificates>) -> Result<Self> {
         let file = dir.join("config.json");
         let config = if file.exists() {
@@ -98,10 +204,19 @@ impl State {
         } else {
             Config::default()
         };
+        let engine = engine::Catalog::discover(config.engine.as_deref());
+        let services = Self::services_for(&dir, &config, &engine.current)?;
         let (changes, _) = tokio::sync::watch::channel(0);
         let mut state = Self {
             changes: changes.clone(),
-            services: std::sync::Arc::new(instances::Services::new(dir.clone())),
+            services,
+            engine,
+            starting: Default::default(),
+            stopping: None,
+            failures: Default::default(),
+            failed_logs: Default::default(),
+            launch_lock: Default::default(),
+            closing: Default::default(),
             dir,
             port,
             tls,
@@ -112,6 +227,9 @@ impl State {
             hits: Default::default(),
             used: Default::default(),
             traffic: traffic::Traffic::new(changes),
+            history_epoch: 0,
+            traces: None,
+            trace_revision: 0,
             tracking: json!({"status":"starting","message":""}),
             containers: Vec::new(),
         };
@@ -126,7 +244,21 @@ impl State {
         Ok(())
     }
     fn refresh(&mut self, mut config: Config) -> Result<()> {
-        let projects = discover::scan(&config.roots)?;
+        let mut projects = discover::scan(&config.roots)?;
+        config.runtimes.retain(|id, choice| {
+            projects
+                .iter()
+                .any(|p| &p.id == id && p.runtime_options.contains(choice))
+        });
+        for p in &mut projects {
+            if let Some(choice) = config.runtimes.get(&p.id) {
+                discover::choose(p, choice)?
+            }
+            p.definition = discover::definition_digest(p);
+        }
+        if config.primary_engine.is_none() && self.engine.known() {
+            config.primary_engine = Some(self.engine.current.key());
+        }
         let mut names = HashSet::new();
         let mut ids = HashSet::new();
         for p in &projects {
@@ -146,13 +278,18 @@ impl State {
         for old in &self.projects {
             if fingerprints.get(&old.id) != Some(&old.fingerprint()) {
                 self.manager.stop(&old.id)?;
+                self.failures.remove(&old.id);
+                self.failed_logs.remove(&old.id);
                 self.used.remove(&old.id);
                 self.hits.remove(&old.id);
             }
         }
-        config
-            .trusted
-            .retain(|id, digest| fingerprints.get(id) == Some(digest));
+        config.trusted.retain(|id, digest| {
+            projects
+                .iter()
+                .find(|p| &p.id == id)
+                .is_some_and(|p| self.authorization(p) == *digest)
+        });
         if let Some(tls) = &self.tls {
             if !self.tls_initialized
                 || !projects
@@ -164,14 +301,18 @@ impl State {
                 self.tls_initialized = true;
             }
         }
-        if config.roots != self.config.roots || config.trusted != self.config.trusted {
+        if config.roots != self.config.roots
+            || config.trusted != self.config.trusted
+            || config.runtimes != self.config.runtimes
+            || config.primary_engine != self.config.primary_engine
+        {
             self.save(config)?;
         }
         self.projects = projects;
         Ok(())
     }
     fn trusted(&self, p: &Project) -> bool {
-        self.config.trusted.get(&p.id) == Some(&p.fingerprint())
+        self.config.trusted.get(&p.id) == Some(&self.authorization(p))
     }
     fn project(&self, id: &str) -> Result<Project> {
         self.projects
@@ -198,25 +339,33 @@ impl State {
         self.order(id, &mut HashSet::new(), &mut plan)?;
         Ok(plan)
     }
-    fn start(&mut self, id: &str) -> Result<u16> {
+    fn ready_port(&mut self, id: &str) -> Result<Option<u16>> {
         let plan = self.plan(id)?;
         for p in &plan {
+            ensure!(
+                self.stopping.as_ref() != Some(&p.id),
+                "{} is stopping",
+                p.name
+            );
             ensure!(self.trusted(p), "Review and trust {} first", p.name);
         }
         let mut port = 0;
         for p in plan {
             port = match self.manager.port(&p.id) {
                 Some(n) => n,
-                None => self.manager.start(&p)?,
+                None => return Ok(None),
             };
             self.used.insert(p.id, Instant::now());
         }
-        Ok(port)
+        Ok(Some(port))
     }
     fn busy(&mut self, id: &str) -> bool {
+        if self.starting.contains(id) || self.stopping.as_deref() == Some(id) {
+            return true;
+        }
         for p in &self.projects {
             if p.id != id
-                && self.manager.port(&p.id).is_some()
+                && (self.stopping.as_ref() == Some(&p.id) || self.manager.port(&p.id).is_some())
                 && self.plan(&p.id).is_ok_and(|v| v.iter().any(|q| q.id == id))
             {
                 return true;
@@ -264,9 +413,25 @@ impl State {
         let mut list = vec![];
         for p in &self.projects {
             let mut item = json!(p);
+            if p.runtime_options.len() > 1 {
+                item["runtime_options"] = json!(p.runtime_options);
+                item["runtime_override"] = json!(self.config.runtimes.get(&p.id));
+            }
+            if p.uses_engine() {
+                item["engine_name"] = json!(self.engine.current.name);
+            }
+            item["starting"] = json!(self.starting.contains(&p.id));
+            item["stopping"] = json!(self.stopping.as_ref() == Some(&p.id));
+            if let Some(err) = self.failures.get(&p.id) {
+                item["startup_error"] = json!(err);
+            }
             if let Some(group) = &p.worktree_group {
                 item["worktree_group"] = json!(group);
                 item["linked_roots"] = json!(p.linked_roots);
+            }
+            if let (Some(repository), Some(checkout)) = (&p.repository_path, &p.checkout_path) {
+                item["repository_path"] = json!(repository);
+                item["checkout_path"] = json!(checkout);
             }
             item["dependency_ids"] = json!(p.depends_on);
             item["depends_on"] = json!(p
@@ -292,6 +457,9 @@ impl State {
             item["trusted"] = json!(self.trusted(p));
             item["running"] = json!(self.manager.port(&p.id).is_some());
             item["url"] = json!(format!("{scheme}://{}:{}", p.domain, self.port));
+            if let Some(path) = &p.open_path {
+                item["open_url"] = json!(format!("{scheme}://{}:{}{path}", p.domain, self.port));
+            }
             if counts {
                 item["requests"] = json!(self.hits.get(&p.id).copied().unwrap_or(0));
             }
@@ -313,6 +481,10 @@ impl State {
         list
     }
     fn state(&mut self) -> Value {
+        let events = self.traffic.events();
+        self.state_with_events(events)
+    }
+    fn state_with_events(&mut self, events: Value) -> Value {
         let list = self.project_list(true);
         let scopes = self.scopes();
         let tracked = !scopes.is_empty();
@@ -326,7 +498,15 @@ impl State {
         } else {
             json!({"status":"idle","message":""})
         };
-        json!({"containers":containers,"tracking":tracking,"roots":self.config.roots,"idle_minutes":self.config.idle_minutes,"projects":list,"events":self.traffic.events(),"capture":self.traffic.capture(),"https":self.tls.is_some()})
+        let mut state = json!({
+            "containers":containers, "tracking":tracking, "roots":self.config.roots,
+            "idle_minutes":self.config.idle_minutes, "history_epoch":self.history_epoch,
+            "otlp":self.traces.is_some(), "trace_revision":self.trace_revision,
+            "capture":self.traffic.capture(), "https":self.tls.is_some(),
+        });
+        state["projects"] = Value::Array(list);
+        state["events"] = events;
+        state
     }
     fn action(&mut self, action: &str, input: Value) -> Result<Value> {
         let id = input["id"].as_str().unwrap_or("");
@@ -362,13 +542,21 @@ impl State {
             ),
             "clear" => {
                 self.traffic.clear();
+                self.history_epoch = self.history_epoch.wrapping_add(1);
+                if let Some(traces) = &mut self.traces {
+                    *traces = Default::default();
+                }
                 self.hits.clear();
             }
             "traffic" => {
-                return self
+                let mut detail = self
                     .traffic
                     .detail(input["trace_id"].as_u64().context("Invalid trace ID")?)
-                    .context("Request expired")
+                    .context("Request expired")?;
+                if let Some(traces) = &self.traces {
+                    traces.attach(&mut detail);
+                }
+                return Ok(detail);
             }
 
             "add" | "remove" | "scan" => {
@@ -407,10 +595,38 @@ impl State {
                     }
                 }
             }
+            "runtime" => {
+                let p = self.project(id)?;
+                ensure!(
+                    p.runtime_options.len() > 1,
+                    "Project has no alternative runtime"
+                );
+                ensure!(
+                    !self.starting.contains(id)
+                        && self.stopping.as_deref() != Some(id)
+                        && self.manager.port(id).is_none(),
+                    "Stop this project first"
+                );
+                let mut config = self.config.clone();
+                match input.get("runtime") {
+                    Some(Value::Null) => {
+                        config.runtimes.remove(id);
+                    }
+                    Some(Value::String(choice)) if p.runtime_options.contains(choice) => {
+                        config.runtimes.insert(id.into(), choice.clone());
+                    }
+                    _ => bail!("Unsupported runtime for this project"),
+                }
+                if config.runtimes != self.config.runtimes {
+                    config.trusted.remove(id);
+                    self.refresh(config)?;
+                    self.failures.remove(id);
+                }
+            }
             "trust" => {
                 let mut config = self.config.clone();
                 let p = self.project(id)?;
-                config.trusted.insert(id.into(), p.fingerprint());
+                config.trusted.insert(id.into(), self.authorization(&p));
                 self.save(config)?;
             }
             "revoke" | "stop" => {
@@ -424,10 +640,17 @@ impl State {
                     self.save(config)?;
                 }
             }
-            "start" => return Ok(json!({"port":self.start(id)?})),
             "logs" => {
                 self.project(id)?;
-                return Ok(json!({"logs":self.manager.logs(id)}));
+                let mut logs = self
+                    .failed_logs
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| self.manager.logs(id));
+                if let Some(message) = self.failures.get(id) {
+                    logs = format!("{message}\n{logs}");
+                }
+                return Ok(json!({"logs":logs}));
             }
             _ => bail!("Unknown action"),
         }
@@ -438,6 +661,24 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn launch(state: State, id: &str) -> Result<State> {
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(state));
+        server::start(&shared, id)?;
+        Ok(std::sync::Arc::into_inner(shared)
+            .unwrap()
+            .into_inner()
+            .unwrap())
+    }
+    #[test]
+    fn clearing_history_invalidates_details_even_before_another_event() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut state = State::open(dir.path().into(), 47100, None)?;
+        let previous = state.state()["history_epoch"].clone();
+        state.action("clear", json!({}))?;
+        assert_ne!(state.state()["history_epoch"], previous);
+        Ok(())
+    }
+
     #[test]
     fn worker_explicit_start_and_stop() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -450,9 +691,9 @@ mod tests {
             .find(|p| p.name == "jobs")
             .unwrap()
             .clone();
-        assert!(state.action("start", json!({"id":worker.id})).is_err());
+        assert!(state.ready_port(&worker.id).is_err());
         state.action("trust", json!({"id":worker.id}))?;
-        state.action("start", json!({"id":worker.id}))?;
+        state = launch(state, &worker.id)?;
         state.used.insert(
             worker.id.clone(),
             Instant::now() - std::time::Duration::from_secs(100000),
@@ -488,7 +729,7 @@ mod tests {
         state.action("idle", json!({"id":id,"minutes":0}))?;
         assert!(!state.trusted(&state.projects[0]));
         state.action("trust", json!({"id":id}))?;
-        state.start(&id)?;
+        state = launch(state, &id)?;
         state.used.insert(
             id.clone(),
             Instant::now() - std::time::Duration::from_secs(180),
@@ -525,7 +766,7 @@ mod tests {
         state.action("add", json!({"path":dir.path(),"depth":0}))?;
         let id = state.projects[0].id.clone();
         state.action("trust", json!({"id":id}))?;
-        state.start(&id)?;
+        state = launch(state, &id)?;
         assert!(
             state.state()["projects"][0]["seconds_left"]
                 .as_u64()
@@ -556,8 +797,8 @@ mod tests {
                 .insert(name.into(), project.fingerprint());
             state.projects.push(project);
         }
-        state.start("web")?;
-        state.start("worker")?;
+        state = launch(state, "web")?;
+        state = launch(state, "worker")?;
         let expired = Instant::now() - std::time::Duration::from_secs(61);
         for id in ["web", "store"] {
             state.used.insert(id.into(), expired);
@@ -572,7 +813,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn an_exited_process_notifies_the_window_once_and_keeps_its_log() -> Result<()> {
+    fn a_failed_start_preserves_logs_without_repeated_notifications() -> Result<()> {
         let dir = tempfile::tempdir()?;
         fs::write(
             dir.path().join("branchquay.toml"),
@@ -582,16 +823,20 @@ mod tests {
         state.action("add", json!({"path":dir.path(),"depth":0}))?;
         let id = state.projects[0].id.clone();
         state.action("trust", json!({"id":id}))?;
-        state.start(&id)?;
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(state));
+        assert!(server::start(&shared, &id).is_err());
+        let mut state = shared.lock().unwrap();
+        assert!(state.failures.contains_key(&id));
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         while state.manager.port(&id).is_some() {
             assert!(Instant::now() < deadline, "Process did not finish");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let mut updates = state.changes.subscribe();
-        state.idle();
-        assert!(updates.has_changed()?);
-        assert!(state.manager.logs(&id).contains("finished"));
+        assert!(state.action("logs", json!({"id":&id}))?["logs"]
+            .as_str()
+            .unwrap()
+            .contains("finished"));
         updates.borrow_and_update();
         state.idle();
         assert!(!updates.has_changed()?);
@@ -607,7 +852,7 @@ mod tests {
         state.action("add", json!({"path":dir.path(),"depth":0}))?;
         let id = state.projects[0].id.clone();
         state.action("trust", json!({"id":id}))?;
-        state.action("start", json!({"id":id}))?;
+        state = launch(state, &id)?;
         state.refresh(state.config.clone())?;
         assert!(state.trusted(&state.projects[0]));
         assert_eq!(state.manager.port(&id), Some(8000));

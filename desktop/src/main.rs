@@ -3,6 +3,7 @@
 mod bridge;
 mod design;
 mod environment;
+mod import;
 mod installation;
 mod jump;
 mod language;
@@ -34,6 +35,7 @@ enum Page {
     Services,
     Settings,
     Jump,
+    Import,
     Logs,
     Trust,
     Usage,
@@ -59,6 +61,7 @@ struct State {
     tools: Vec<(&'static str, bool)>,
     rebinding: Option<usize>,
     jump: jump::Jump,
+    import: import::Import,
     env: environment::Environment,
     review: Option<String>,
     settings_offset: [f32; 2],
@@ -104,9 +107,10 @@ impl State {
                 .log_id()
                 .map(|id| Interest::Logs(id.to_owned()))
                 .unwrap_or(Interest::Paused),
+            Page::Settings if self.settings == settings::Tab::Services => Interest::DockerSettings,
             Page::Settings => Interest::Settings,
             Page::Usage => Interest::Usage,
-            Page::Environment | Page::Jump | Page::Trust => Interest::Paused,
+            Page::Environment | Page::Jump | Page::Import | Page::Trust => Interest::Paused,
         }
     }
     fn sync_interest(&self) {
@@ -131,6 +135,9 @@ impl State {
         if self.page == Page::Services {
             self.services.leave();
         }
+        if self.page == Page::Import {
+            self.import = Default::default();
+        }
         if self.page == Page::Environment {
             self.env = Default::default();
         }
@@ -154,6 +161,17 @@ impl State {
             self.settings = settings::Tab::Folders;
         }
         self.sync_interest();
+    }
+    fn open_palette(&mut self) {
+        self.navigate(Page::Jump);
+        self.next_focus = Some("palette-input");
+    }
+    fn dismiss_dialog(&mut self) {
+        if self.page == Page::Import && self.import.from_settings {
+            projects::folder(self);
+        } else {
+            self.navigate(Page::Traffic);
+        }
     }
     fn toggle(&mut self, page: Page) {
         self.navigate(if page == self.page {
@@ -187,7 +205,52 @@ impl State {
             }
         }
     }
+    fn show_traffic(&mut self) {
+        self.traffic.expand(false);
+        self.navigate(Page::Traffic);
+    }
+    fn show_requests(&mut self) {
+        self.traffic.expand(true);
+        self.navigate(Page::Traffic);
+    }
+    fn toggle_feed(&mut self) {
+        self.traffic.frozen = !self.traffic.frozen;
+        self.traffic.pause();
+        if let Some(client) = &self.client {
+            client.refresh();
+        }
+    }
+    fn search_requests(&mut self) {
+        self.navigate(Page::Traffic);
+        self.traffic.searching = true;
+        self.next_focus = Some("traffic-search");
+    }
+    fn show_logs(&mut self) {
+        if let Some((id, title)) = self.traffic.log_target(self) {
+            self.open_logs(&id, &title);
+        } else {
+            self.navigate(Page::Logs);
+        }
+    }
+    fn remember_site(&mut self, id: &str) {
+        if self.layout.recent_sites.first().is_some_and(|v| v == id)
+            || projects::lookup(self, id).is_none()
+        {
+            return;
+        }
+        self.layout.recent_sites.retain(|v| v != id);
+        self.layout.recent_sites.insert(0, id.to_owned());
+        self.layout.recent_sites.truncate(8);
+        self.save_layout();
+    }
     fn select_node(&mut self, id: &str) {
+        self.remember_site(id);
+        if self.page == Page::Logs {
+            self.traffic.set_node(Some(id));
+            self.show_logs();
+            self.sync_interest();
+            return;
+        }
         let clear = self.traffic.node() == Some(id) && !self.traffic.has_request();
         self.traffic.set_node(if clear { None } else { Some(id) });
         self.projects.dismiss();
@@ -202,7 +265,8 @@ impl State {
     fn reveal(&mut self, id: &str) {
         self.navigate(Page::Traffic);
         self.traffic.set_node(Some(id));
-        self.projects.reset_search();
+        projects::reveal(self, id);
+        self.remember_site(id);
         self.layout.collapsed = false;
         self.reveal_row = Some((id.into(), projects::row_offset(self, id)));
         self.sync_interest();
@@ -216,14 +280,34 @@ impl State {
     }
     fn update_snapshot(&mut self, mut value: Value) {
         if value.get("events").is_none() {
-            for key in ["events", "capture", "containers", "tracking"] {
+            for key in [
+                "events",
+                "capture",
+                "containers",
+                "tracking",
+                "history_epoch",
+                "trace_revision",
+            ] {
                 if let Some(v) = self.snapshot.get_mut(key) {
                     value[key] = v.take();
                 }
             }
         }
         if self.page == Page::Traffic {
-            self.traffic.reconcile(&value);
+            if value["history_epoch"] != self.snapshot["history_epoch"] {
+                self.traffic.clear();
+            }
+            if value["trace_revision"] != self.snapshot["trace_revision"] && value["otlp"] == true {
+                self.traffic.refresh_trace();
+            }
+            self.traffic.reconcile(
+                &self.snapshot,
+                &value,
+                self.layout.motion && self.traffic_visible(),
+            );
+            if self.traffic.holding_rows() && self.snapshot.get("events").is_some() {
+                value["events"] = self.snapshot["events"].take();
+            }
         }
         if let Some(id) = self.traffic.node()
             && self.snapshot["projects"]
@@ -235,8 +319,13 @@ impl State {
         {
             self.traffic.set_node(None);
         }
-        self.projects.reconcile_roots(&value["roots"]);
+        let inventory_changed = self.snapshot["roots"] != value["roots"]
+            || self.snapshot["projects"].as_array().map(Vec::len)
+                != value["projects"].as_array().map(Vec::len);
         self.snapshot = value;
+        if inventory_changed {
+            projects::prune_folds(self);
+        }
     }
     fn error(&mut self, message: String) {
         self.warning = Some(message);
@@ -263,9 +352,13 @@ impl State {
     }
     fn completed(&mut self, op: &'static str, result: Result<Value, String>) {
         self.busy = false;
+        if op == "preview-folder" {
+            import::receive(self, result);
+            return;
+        }
         match result {
             Ok(value) if op.starts_with("services/") => {
-                if self.page == Page::Services {
+                if self.page == Page::Services || self.page == Page::Settings {
                     self.services.receive(op, value);
                 }
                 if !self.active() {
@@ -286,10 +379,20 @@ impl State {
                 }
             }
             Ok(_) if op == "add" => {
-                self.projects.picked(String::new());
-                self.navigate(Page::Traffic);
+                self.projects.finish_edit();
+                if self.page == Page::Import
+                    || (self.page == Page::Settings && self.settings == settings::Tab::Folders)
+                {
+                    self.projects.reset_search();
+                    self.navigate(Page::Traffic);
+                }
             }
-            Ok(_) if op == "clear" => self.traffic.close(),
+            Ok(_) if op == "clear" => self.traffic.clear(),
+            Ok(value) if op == "otlp" => {
+                if value == false {
+                    self.traffic.forget_traces();
+                }
+            }
             Ok(_) => {}
             Err(e) => {
                 if op.starts_with("services/") {
@@ -301,7 +404,9 @@ impl State {
     }
     fn refresh(&mut self) {
         self.warning = None;
-        if matches!(self.page, Page::Logs | Page::Services) {
+        if matches!(self.page, Page::Logs | Page::Services)
+            || matches!(self.interest(), Interest::DockerSettings)
+        {
             if let Some(c) = &self.client {
                 c.refresh()
             }
@@ -345,8 +450,12 @@ impl State {
                         .into(),
                     ..Default::default()
                 },
-                |s: &mut State, result, _| match result {
-                    Ok(Some(path)) => s.projects.picked(path.to_string_lossy().into_owned()),
+                move |s: &mut State, result, tx| match result {
+                    Ok(Some(path)) => {
+                        let path = path.to_string_lossy().into_owned();
+                        import::begin(s, path);
+                        s.finish_action(tx);
+                    }
                     Ok(None) => {}
                     Err(e) => s.error(e.to_string()),
                 },
@@ -414,6 +523,8 @@ fn allowed(address: &str) -> bool {
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let normalized = shortcuts::physical_command(ev, tx.physical_key());
+    let ev = normalized.as_ref().unwrap_or(ev);
     if s.page == Page::Environment {
         if environment::on_key(s, ev, tx) {
             return true;
@@ -433,17 +544,13 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     match ev.key {
-        Key::Command('1') => {
-            s.navigate(Page::Traffic);
-            s.layout.collapsed = false;
-            s.next_focus = Some("project-search");
-        }
-        Key::Command('2') => s.toggle(Page::Services),
-        Key::Command('3') => s.navigate(Page::Traffic),
+        Key::Command('1') => s.show_traffic(),
+        Key::Command('2') => s.show_requests(),
+        Key::Command('3') => s.show_logs(),
+        Key::Command('f') if s.page == Page::Traffic => s.search_requests(),
         Key::Command('r') => s.refresh(),
         Key::Command('o') => {
-            s.navigate(Page::Settings);
-            s.settings = settings::Tab::Folders;
+            s.navigate(Page::Traffic);
             s.pick_folder();
         }
         Key::Command('+' | '=' | '-' | '0') => {
@@ -454,7 +561,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             };
             s.save_layout();
         }
-        Key::Command('w') if s.page != Page::Traffic => s.navigate(Page::Traffic),
+        Key::Command('w') if s.page != Page::Traffic => s.dismiss_dialog(),
         Key::Command('w') => tx.close_window(),
         Key::Command('q') => tx.quit(),
         Key::Escape => {
@@ -464,7 +571,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         return false;
                     }
                 } else if !(s.page == Page::Services && s.services.escape()) {
-                    s.navigate(Page::Traffic);
+                    s.dismiss_dialog();
                 }
             }
         }
@@ -478,7 +585,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     set_typography(&s.layout);
     let p = s.layout.colors(cx.system_dark());
     let (w, h) = cx.window_size();
-    workspace::view(s, p, w, h)
+    workspace::view(
+        s,
+        p,
+        w,
+        h,
+        !cx.is_reduced_motion() && s.layout.motion && s.traffic_visible(),
+    )
 }
 
 fn main() {

@@ -8,6 +8,9 @@ use std::{fs, path::Path};
 pub(crate) struct Layout {
     pub sidebar_width: f32,
     pub collapsed: bool,
+    pub recent_sites: Vec<String>,
+    pub favorites: std::collections::BTreeSet<String>,
+    pub folded_projects: std::collections::BTreeSet<String>,
     pub requests_height: f32,
     pub detail_width: f32,
     pub row_count: usize,
@@ -25,10 +28,13 @@ pub(crate) struct Layout {
 impl Default for Layout {
     fn default() -> Self {
         Self {
-            sidebar_width: 282.,
+            sidebar_width: 268.,
             collapsed: false,
+            recent_sites: Vec::new(),
+            favorites: Default::default(),
+            folded_projects: Default::default(),
             requests_height: 0.,
-            detail_width: 344.,
+            detail_width: 396.,
             row_count: 30,
             filter: 0,
             motion: true,
@@ -51,8 +57,9 @@ impl Layout {
             .and_then(|dir| fs::read(dir.join("desktop.json")).ok())
             .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok());
         let mut layout = saved.unwrap_or_default();
+        layout.recent_sites.truncate(8);
         layout.row_count = layout.row_count.clamp(1, 300);
-        layout.filter = layout.filter.min(9);
+        layout.filter = layout.filter.min(10);
         layout.font_size = layout.font_size.clamp(10, 20);
         layout.font_family = layout.font_family.min(crate::design::UI_FONTS.len() - 1);
         layout.mono_family = layout.mono_family.min(crate::design::CODE_FONTS.len() - 1);

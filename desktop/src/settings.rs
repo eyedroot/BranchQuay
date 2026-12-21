@@ -1,7 +1,7 @@
 pub(crate) mod controls;
 
 use crate::{Page, State, design::*};
-use rune::{El, ScrollSpec, Tx, col, el, row};
+use rune::{El, ScrollSpec, Tx, col, el};
 use serde_json::json;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -64,7 +64,7 @@ pub(crate) fn view(s: &State, p: Palette, width: f32, height: f32) -> El {
         "eye", "traffic", "timer", "box", "folder", "link", "check", "keyboard",
     ]) {
         rail = rail.child(
-            row()
+            control_row()
                 .key(key)
                 .role("button")
                 .focusable(true)
@@ -72,7 +72,6 @@ pub(crate) fn view(s: &State, p: Palette, width: f32, height: f32) -> El {
                 .h(34.)
                 .px(10.)
                 .gap(9.)
-                .center_y()
                 .radius(7.)
                 .fill(if s.settings == tab {
                     p.soft
@@ -110,27 +109,31 @@ pub(crate) fn view(s: &State, p: Palette, width: f32, height: f32) -> El {
         Tab::Status => crate::installation::view(s, p),
         Tab::Shortcuts => crate::shortcuts::view(s, p, right_width),
     };
-    row().size(width, height).fill(p.card).child(rail).child(
-        col()
-            .w(width - 180.)
-            .h(height)
-            .padding(18.)
-            .gap(12.)
-            .child(row().center_y().child(el().grow(1.)).child(tool(
-                "close-settings",
-                "close",
-                s.tr("Close", "닫기", "閉じる"),
-                p,
-                |s| s.navigate(Page::Traffic),
-            )))
-            .child(
-                col()
-                    .grow(1.)
-                    .min_h(0.)
-                    .scroll(ScrollSpec::default())
-                    .child(body.key(format!("settings-body-{:?}", s.settings))),
-            ),
-    )
+    rune::row()
+        .size(width, height)
+        .fill(p.card)
+        .child(rail)
+        .child(
+            col()
+                .w(width - 180.)
+                .h(height)
+                .padding(18.)
+                .gap(12.)
+                .child(control_row().child(el().grow(1.)).child(tool(
+                    "close-settings",
+                    "close",
+                    s.tr("Close", "닫기", "閉じる"),
+                    p,
+                    |s| s.navigate(Page::Traffic),
+                )))
+                .child(
+                    col()
+                        .grow(1.)
+                        .min_h(0.)
+                        .scroll(ScrollSpec::default())
+                        .child(body.key(format!("settings-body-{:?}", s.settings))),
+                ),
+        )
 }
 
 fn appearance(s: &State, p: Palette) -> El {
@@ -148,14 +151,14 @@ fn appearance(s: &State, p: Palette) -> El {
     ];
     let mut themes = col().gap(8.);
     for group in 0..2 {
-        let mut cards = row().gap(7.);
+        let mut cards = control_row().gap(7.);
         for (i, &name) in names.iter().enumerate().skip(group * 5).take(5) {
             let preview = crate::layout::Layout {
                 theme: i,
                 ..Default::default()
             }
             .colors(p.dark);
-            let dots = row()
+            let dots = control_row()
                 .gap(5.)
                 .center()
                 .child(el().size(8., 8.).radius(4.).fill(preview.accent))
@@ -183,7 +186,7 @@ fn appearance(s: &State, p: Palette) -> El {
                     )
                     .hover(p.hover)
                     .child(
-                        row()
+                        control_row()
                             .h(38.)
                             .w(75.)
                             .center()
@@ -283,7 +286,7 @@ fn appearance(s: &State, p: Palette) -> El {
             })
             .collect(),
     );
-    let languages = row()
+    let languages = control_row()
         .gap(5.)
         .child(choice(
             "lang-ko",
@@ -307,8 +310,7 @@ fn appearance(s: &State, p: Palette) -> El {
             |s| s.set_language(crate::Language::English),
         ));
     let setting = |title: &str, control: El| {
-        row()
-            .center_y()
+        control_row()
             .w_full()
             .gap(7.)
             .min_h(32.)
@@ -376,7 +378,7 @@ fn toggle(
                 .fill(rune::Color::WHITE)
                 .absolute(if checked { 16. } else { 2. }, 2.),
         );
-    row()
+    control_row()
         .key(key)
         .role("switch")
         .checked(checked)
@@ -384,7 +386,6 @@ fn toggle(
         .label(title)
         .h(30.)
         .w_full()
-        .center_y()
         .radius(6.)
         .hover(p.hover)
         .child(label(title, 13., p.ink).grow(1.).min_w(0.))
@@ -453,6 +454,15 @@ fn flow(s: &State, p: Palette) -> El {
             p.muted,
         ))
         .child(counts)
+        .child(toggle("otlp-toggle",s.tr("Receive OTLP JSON for this session","이번 실행 중 OTLP JSON 수신","このセッションで OTLP JSON を受信"),s.snapshot["otlp"] == true,p,|s| {
+            s.request("otlp",json!({"enabled":s.snapshot["otlp"] != true}));
+        }))
+        .child(label(s.tr(
+            "Match traceparent IDs in Timing. Only local, uncompressed JSON with X-BranchQuay: 1 is accepted. Disabling clears spans.",
+            "타이밍 탭에서 traceparent가 일치하는 처리 구간을 봅니다. 로컬에서 X-BranchQuay: 1 헤더와 압축하지 않은 JSON을 보내세요. 끄면 수집한 구간을 삭제합니다.",
+            "時間タブで traceparent が一致するスパンを表示します。X-BranchQuay: 1 ヘッダー付きのローカル非圧縮 JSON のみ対応します。無効にするとスパンを消去します。"
+        ),12.,p.muted).wrap())
+        .child(mono(format!("http://127.0.0.1:{}/v1/traces",crate::bridge::port()),12.,p.ink).selectable(true))
         .child(button(
             "reset-panels",
             s.tr(
@@ -518,10 +528,116 @@ fn services(s: &State, p: Palette) -> El {
         None => s.tr("Checking Docker…", "Docker 확인 중…", "Docker を確認中…"),
     };
     let count = data["instances"].as_array().map_or(0, |v| v.len());
-    col()
-        .gap(16.)
-        .child(bold("Docker", 20., p.ink))
-        .child(label(status, 13., p.muted))
+    let engine = &data["engine"];
+    let name = engine["name"].as_str().unwrap_or("Docker");
+    let automatic = engine["automatic"] == true;
+    let current = if automatic {
+        s.tr("Automatic", "자동", "自動")
+    } else {
+        engine["name"].as_str().unwrap_or("")
+    };
+    let mut choices: Vec<controls::OptionAction> = vec![(
+        "auto".into(),
+        s.tr("Automatic", "자동", "自動").into(),
+        Box::new(|s| s.request("engine/select", json!({"id":"auto"}))),
+    )];
+    if let Some(options) = engine["options"].as_array() {
+        for option in options {
+            if let (Some(id), Some(name)) = (option["id"].as_str(), option["name"].as_str()) {
+                let id = id.to_owned();
+                choices.push((
+                    id.clone(),
+                    name.to_owned(),
+                    Box::new(move |s| s.request("engine/select", json!({"id":id}))),
+                ));
+            }
+        }
+    }
+    let mut content = col().gap(16.).child(bold("Docker", 20., p.ink));
+    if engine["options"].is_array() && !s.busy {
+        content = content.child(
+            control_row()
+                .key("engine-choice")
+                .gap(12.)
+                .child(controls::select(s, p, "engine-select", current, choices))
+                .child(
+                    label(format!("{name}  ·  {status}"), 12., p.muted)
+                        .min_w(0.)
+                        .grow(1.),
+                ),
+        );
+    } else {
+        content = content.child(control_row().key("engine-pending").child(label(
+            s.tr("Checking Docker…", "Docker 확인 중…", "Docker 確認中…"),
+            13.,
+            p.muted,
+        )));
+    }
+    let hint=s.tr(
+        "Engines keep separate images and volumes. Stop active Docker projects and services before switching. Review project trust again after switching.",
+        "엔진마다 이미지와 볼륨을 따로 저장합니다. 전환하기 전에 Docker 프로젝트와 서비스를 중지하세요. 전환 후에는 프로젝트를 다시 신뢰해야 합니다.",
+        "イメージとボリュームはエンジンごとに保存されます。変更前に Docker プロジェクトとサービスを停止し、変更後にプロジェクトの信頼を再確認してください。"
+    );
+    content = content.child(label(hint, 13., p.muted).wrap());
+    if let (Some(cpu), Some(bytes)) = (
+        engine["limits"]["cpu"].as_u64(),
+        engine["limits"]["memory_bytes"].as_u64(),
+    ) {
+        content = content.child(
+            label(
+                format!("{cpu} CPU  ·  {:.1} GiB", bytes as f64 / 1073741824.),
+                13.,
+                p.ink,
+            )
+            .key("engine-limits"),
+        );
+        if engine["can_configure"] == true {
+            content=content.child(label(s.tr(
+                "Stop Colima before changing its limits. This also affects containers outside BranchQuay.",
+                "할당량을 변경하려면 Colima를 먼저 중지하세요. 다른 앱에서 실행 중인 컨테이너도 중지됩니다.",
+                "割り当ての変更には Colima の停止が必要です。他のアプリのコンテナも停止します。"
+            ),12.,p.muted).key("engine-limits-help").wrap());
+        }
+    }
+    if !s.busy && data["docker"] == false && engine["can_start"] == true {
+        content = content.child(button(
+            "engine-start",
+            s.tr("Start engine", "엔진 시작", "エンジンを起動"),
+            p,
+            |s| s.request("engine/start", json!({})),
+        ));
+        if let Some(presets) = engine["presets"].as_array().filter(|p| !p.is_empty()) {
+            content = content.child(label(
+                s.tr(
+                    "Or start Colima with new CPU and memory limits",
+                    "CPU와 메모리 할당량을 변경해 Colima 시작",
+                    "CPU とメモリの割り当てを変更して Colima を起動",
+                ),
+                13.,
+                p.ink,
+            ));
+            for preset in presets {
+                let (Some(cpu), Some(memory)) = (preset["cpu"].as_u64(), preset["memory"].as_u64())
+                else {
+                    continue;
+                };
+                content = content.child(button(
+                    format!("engine-start-{cpu}-{memory}"),
+                    format!("{cpu} CPU / {memory} GiB"),
+                    p,
+                    move |s| s.request("engine/start", json!({"cpu":cpu,"memory":memory})),
+                ));
+            }
+        }
+    }
+    content = content.child(button(
+        "engine-refresh",
+        s.tr("Refresh", "새로고침", "更新"),
+        p,
+        |s| s.refresh(),
+    ));
+    content
+
         .child(label(
             match s.lang {
                 crate::Language::Korean => format!("등록된 로컬 서비스 {count}개"),

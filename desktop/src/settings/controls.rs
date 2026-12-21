@@ -1,5 +1,5 @@
 use crate::{State, design::*};
-use rune::{El, PopupItem, PopupMenu, Tx, row};
+use rune::{El, PopupItem, PopupMenu, Tx};
 use std::rc::Rc;
 
 pub(crate) type OptionAction = (String, String, Box<dyn Fn(&mut State)>);
@@ -16,7 +16,7 @@ pub(crate) fn select(
         menu = menu.item(PopupItem::new(id.clone(), title.clone()).checked(title == current));
     }
     let options = Rc::new(options);
-    row()
+    control_row()
         .key(key)
         .role("button")
         .focusable(true)
@@ -24,7 +24,6 @@ pub(crate) fn select(
         .h(30.)
         .w(if key == "site-idle" { 134. } else { 192. })
         .px(10.)
-        .center_y()
         .radius(6.)
         .fill(p.field)
         .border(1., p.line)
