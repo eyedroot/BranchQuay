@@ -28,7 +28,12 @@ pub(crate) fn select(
         .fill(p.field)
         .border(1., p.line)
         .hover(p.hover)
-        .child(label(current, 12.5, p.ink).grow(1.).min_w(0.))
+        .child(
+            label(current, 12.5, p.ink)
+                .grow(1.)
+                .min_w(0.)
+                .help_when_truncated(current.to_owned()),
+        )
         .child(icon("selector", 15., p.muted))
         .on_press(move |_s: &mut State, tx: &mut Tx| {
             let options = options.clone();

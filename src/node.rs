@@ -104,7 +104,20 @@ fn installed(wanted: &str) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn configure(p: &Project, cmd: &mut Command, ca: Option<&Path>) -> Result<()> {
+fn next_node_options(existing: Option<&str>) -> String {
+    match existing.filter(|value| !value.is_empty()) {
+        Some(value) => format!("{value} --dns-result-order=ipv4first"),
+        None => "--dns-result-order=ipv4first".into(),
+    }
+}
+
+pub(crate) fn configure(
+    p: &Project,
+    cmd: &mut Command,
+    ca: Option<&Path>,
+    url: &str,
+    directory: &Path,
+) -> Result<()> {
     if !is_node(p) {
         return Ok(());
     }
@@ -136,6 +149,15 @@ pub(crate) fn configure(p: &Project, cmd: &mut Command, ca: Option<&Path>) -> Re
     }
     if p.framework == "nextjs" {
         cmd.env("ALLOWED_DEV_ORIGINS", &p.domain);
+        let hook = directory.join("next-fetch.cjs");
+        fs::write(&hook, include_bytes!("next_fetch.cjs"))?;
+        let options = next_node_options(env::var("NODE_OPTIONS").ok().as_deref());
+        cmd.env("BRANCHQUAY_SITE_ID", &p.id)
+            .env("BRANCHQUAY_SITE_URL", url)
+            .env(
+                "NODE_OPTIONS",
+                format!("{options} --require={}", serde_json::to_string(&hook)?),
+            );
     }
     Ok(())
 }
@@ -172,6 +194,14 @@ fn check_dependencies(p: &Project) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn next_dns_option_preserves_other_options() {
+        assert_eq!(
+            next_node_options(Some("--trace-warnings")),
+            "--trace-warnings --dns-result-order=ipv4first"
+        );
+        assert_eq!(next_node_options(None), "--dns-result-order=ipv4first");
+    }
     #[test]
     fn version_pins_are_numeric_and_match_whole_components() {
         for invalid in ["", "lts/*", "../../node", "22.*", "2.0.0.0", ">=20", "1.a"] {

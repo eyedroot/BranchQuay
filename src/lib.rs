@@ -1,8 +1,11 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DEFAULT_ADMIN_PORT: u16 = 47831;
 pub mod client;
+mod connections;
 mod containers;
 mod discover;
 mod engine;
+mod gateway;
 pub mod import;
 mod instances;
 mod monitor;
@@ -10,12 +13,15 @@ mod node;
 mod openapi;
 mod otlp;
 mod php_image;
+mod routes;
 mod runtime;
 mod server;
+mod site_address;
 mod sockets;
 mod tls;
 mod traffic;
 use anyhow::{bail, ensure, Context, Result};
+pub use connections::CONNECTION_TARGETS;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 pub use server::{serve, serve_desktop, serve_ready, Desktop};
@@ -26,6 +32,7 @@ use std::{
     path::PathBuf,
     time::Instant,
 };
+pub use tls::{CertificateInfo, CA_NAME};
 pub use traffic::DisplayedRequests;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -36,6 +43,10 @@ pub struct Root {
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub connections: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local_https: bool,
     pub name: String,
     pub path: PathBuf,
     pub framework: String,
@@ -70,6 +81,13 @@ pub struct Project {
     pub repository_path: Option<PathBuf>,
     #[serde(skip)]
     pub checkout_path: Option<PathBuf>,
+    #[serde(skip)]
+    service_key: Option<String>,
+    #[serde(skip)]
+    route_candidates: Vec<String>,
+}
+fn is_false(value: &bool) -> bool {
+    !value
 }
 impl Project {
     fn fingerprint(&self) -> String {
@@ -91,6 +109,10 @@ impl Project {
 #[serde(default)]
 struct Config {
     roots: Vec<Root>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    worktree_routes: BTreeMap<String, String>,
+    connections: BTreeMap<String, BTreeMap<String, String>>,
+    local_https: BTreeMap<String, bool>,
     trusted: BTreeMap<String, String>,
     engine: Option<String>,
     primary_engine: Option<String>,
@@ -121,8 +143,8 @@ struct State {
     tracking: Value,
     containers: Vec<sockets::Endpoint>,
     port: u16,
+    admin_port: u16,
     tls: Option<tls::Certificates>,
-    tls_initialized: bool,
 }
 pub fn home() -> Result<PathBuf> {
     let path = std::env::var_os("BRANCHQUAY_HOME")
@@ -219,8 +241,8 @@ impl State {
             closing: Default::default(),
             dir,
             port,
+            admin_port: 0,
             tls,
-            tls_initialized: false,
             config,
             projects: vec![],
             manager: Default::default(),
@@ -250,12 +272,20 @@ impl State {
                 .iter()
                 .any(|p| &p.id == id && p.runtime_options.contains(choice))
         });
+        config
+            .connections
+            .retain(|id, _| projects.iter().any(|p| &p.id == id));
+        config
+            .local_https
+            .retain(|id, _| projects.iter().any(|p| &p.id == id));
         for p in &mut projects {
             if let Some(choice) = config.runtimes.get(&p.id) {
                 discover::choose(p, choice)?
             }
+            p.configure_connections(&config);
             p.definition = discover::definition_digest(p);
         }
+        routes::group_candidates(&mut projects);
         if config.primary_engine.is_none() && self.engine.known() {
             config.primary_engine = Some(self.engine.current.key());
         }
@@ -275,6 +305,9 @@ impl State {
         }
         let fingerprints: HashMap<_, _> =
             projects.iter().map(|p| (&p.id, p.fingerprint())).collect();
+        config
+            .worktree_routes
+            .retain(|owner, _| ids.contains(owner));
         for old in &self.projects {
             if fingerprints.get(&old.id) != Some(&old.fingerprint()) {
                 self.manager.stop(&old.id)?;
@@ -291,18 +324,20 @@ impl State {
                 .is_some_and(|p| self.authorization(p) == *digest)
         });
         if let Some(tls) = &self.tls {
-            if !self.tls_initialized
+            if tls.needs_renewal()
                 || !projects
                     .iter()
                     .map(|p| &p.domain)
                     .eq(self.projects.iter().map(|p| &p.domain))
             {
                 tls.update(&projects)?;
-                self.tls_initialized = true;
             }
         }
         if config.roots != self.config.roots
+            || config.worktree_routes != self.config.worktree_routes
             || config.trusted != self.config.trusted
+            || config.connections != self.config.connections
+            || config.local_https != self.config.local_https
             || config.runtimes != self.config.runtimes
             || config.primary_engine != self.config.primary_engine
         {
@@ -409,7 +444,6 @@ impl State {
         scopes
     }
     fn project_list(&mut self, counts: bool) -> Vec<Value> {
-        let scheme = if self.tls.is_some() { "https" } else { "http" };
         let mut list = vec![];
         for p in &self.projects {
             let mut item = json!(p);
@@ -420,7 +454,8 @@ impl State {
             if p.uses_engine() {
                 item["engine_name"] = json!(self.engine.current.name);
             }
-            item["starting"] = json!(self.starting.contains(&p.id));
+            let running = self.manager.port(&p.id).is_some();
+            item["starting"] = json!(!running && self.starting.contains(&p.id));
             item["stopping"] = json!(self.stopping.as_ref() == Some(&p.id));
             if let Some(err) = self.failures.get(&p.id) {
                 item["startup_error"] = json!(err);
@@ -434,6 +469,7 @@ impl State {
                 item["checkout_path"] = json!(checkout);
             }
             item["dependency_ids"] = json!(p.depends_on);
+            self.describe_route(p, &mut item);
             item["depends_on"] = json!(p
                 .depends_on
                 .iter()
@@ -442,10 +478,7 @@ impl State {
             let effective = self.idle_effective(p);
             item["idle_override"] = json!(self.config.idle_overrides.get(&p.id));
             item["idle_effective"] = json!(effective);
-            item["seconds_left"] = json!(if p.worker_of.is_none()
-                && effective > 0
-                && self.manager.port(&p.id).is_some()
-            {
+            item["seconds_left"] = json!(if p.worker_of.is_none() && effective > 0 && running {
                 self.used.get(&p.id).map(|t| {
                     effective
                         .saturating_mul(60)
@@ -455,11 +488,12 @@ impl State {
                 None
             });
             item["trusted"] = json!(self.trusted(p));
-            item["running"] = json!(self.manager.port(&p.id).is_some());
-            item["url"] = json!(format!("{scheme}://{}:{}", p.domain, self.port));
+            item["running"] = json!(running);
+            let url = site_address::origin(&p.domain, self.port, self.tls.is_some());
             if let Some(path) = &p.open_path {
-                item["open_url"] = json!(format!("{scheme}://{}:{}{path}", p.domain, self.port));
+                item["open_url"] = Value::String(format!("{url}{path}"));
             }
+            item["url"] = Value::String(url);
             if counts {
                 item["requests"] = json!(self.hits.get(&p.id).copied().unwrap_or(0));
             }
@@ -512,6 +546,44 @@ impl State {
         let id = input["id"].as_str().unwrap_or("");
         match action {
             "state" => return Ok(self.state()),
+            "connection" => self.configure_connection(id, &input)?,
+            "local-https" => {
+                let p = self.project(id)?;
+                ensure!(
+                    p.worker_of.is_none()
+                        && matches!(
+                            p.runtime.as_str(),
+                            "docker" | "docker-php" | "docker-php-mix"
+                        ),
+                    "Unsupported project runtime"
+                );
+                ensure!(
+                    !self.starting.contains(id)
+                        && self.stopping.as_deref() != Some(id)
+                        && self.manager.port(id).is_none(),
+                    "Stop this project first"
+                );
+                let enabled = input["enabled"]
+                    .as_bool()
+                    .context("Invalid HTTPS setting")?;
+                if enabled {
+                    ensure!(
+                        self.tls.is_some() && p.port != 443 && p.port != self.port,
+                        "HTTPS unavailable or port conflict"
+                    );
+                }
+                let mut config = self.config.clone();
+                if enabled {
+                    config.local_https.insert(id.into(), true);
+                } else {
+                    config.local_https.remove(id);
+                }
+                if config.local_https != self.config.local_https {
+                    config.trusted.remove(id);
+                    self.refresh(config)?;
+                }
+            }
+
             "idle" => {
                 let value = input.get("minutes").context("Missing idle minutes")?;
                 let minutes = if value.is_null() {

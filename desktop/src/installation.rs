@@ -1,8 +1,9 @@
-use crate::{State, design::*};
+use crate::{State, design::*, settings};
 use rune::{El, col, el};
 use std::{os::unix::fs::PermissionsExt, path::Path};
 
 pub(crate) fn check_tools(s: &mut State) {
+    crate::certificates::check(s);
     let paths = std::env::var_os("PATH").unwrap_or_default();
     s.tools = [
         "git", "docker", "supabase", "node", "php", "python3", "ruby", "go", "cargo", "java",
@@ -23,7 +24,7 @@ pub(crate) fn check_tools(s: &mut State) {
 }
 
 pub(crate) fn view(s: &State, p: Palette) -> El {
-    let mut checks = group(p);
+    let mut checks = settings::panel(p);
     for (index, &(name, found)) in s.tools.iter().enumerate() {
         if index > 0 {
             checks = checks.child(el().h(1.).fill(p.line));
@@ -63,7 +64,7 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
         checks = checks.child(
             control_row()
                 .key(format!("check-{name}"))
-                .h(34.)
+                .min_h(32.)
                 .gap(9.)
                 .child(el().size(7., 7.).radius(4.).fill(if found {
                     p.green
@@ -81,13 +82,13 @@ pub(crate) fn view(s: &State, p: Palette) -> El {
         );
     }
     col().gap(14.)
-        .child(control_row()
-            .child(bold(s.tr("Installation", "설치 상태", "インストール状況"), 20., p.ink).grow(1.))
-            .child(button("recheck-tools", s.tr("Check again", "다시 확인", "再確認"), p, check_tools)))
-        .child(group(p)
-            .child(control_row().child(label("BranchQuay", 13., p.ink).grow(1.)).child(mono(env!("CARGO_PKG_VERSION"), 12., p.muted)))
+        .child(crate::certificates::view(s, p))
+        .child(settings::panel(p)
+            .child(settings::setting(p, "BranchQuay", mono(env!("CARGO_PKG_VERSION"), 12., p.muted)))
             .child(el().h(1.).fill(p.line))
-            .child(control_row().child(label(s.tr("Embedded engine", "내장 엔진", "内蔵エンジン"), 13., p.ink).grow(1.)).child(mono(branchquay::VERSION, 12., p.muted))))
+            .child(settings::setting(p, s.tr("Embedded engine", "내장 엔진", "内蔵エンジン"), mono(branchquay::VERSION, 12., p.muted))))
+        .child(settings::setting(p, s.tr("Development tools", "개발 도구", "開発ツール"),
+             button("recheck-tools", s.tr("Check again", "다시 확인", "再確認"), p, check_tools)))
         .child(label(s.tr("Tools used by detected projects are marked as needed. Install missing tools, then choose Check again. Restart the app if the PATH changed.", "감지된 프로젝트에 필요한 도구를 표시합니다. 빠진 도구를 설치하고 다시 확인하세요. PATH를 변경했다면 앱을 다시 실행하세요.", "検出されたプロジェクトに必要なツールを表示します。不足分をインストールして再確認してください。PATH を変更した場合はアプリを再起動してください。"), 13., p.muted).wrap())
         .child(checks)
 }
@@ -106,7 +107,7 @@ fn connection(executable: &Path, port: u16) -> String {
 
 pub(crate) fn mcp(s: &State, p: Palette) -> El {
     let port = crate::bridge::port();
-    let capabilities = group(p)
+    let capabilities = settings::panel(p)
         .child(
             control_row().child(mono("state", 13., p.ink).w(75.)).child(
                 label(
@@ -119,7 +120,8 @@ pub(crate) fn mcp(s: &State, p: Palette) -> El {
                     p.muted,
                 )
                 .grow(1.)
-                .min_w(0.),
+                .min_w(0.)
+                .wrap(),
             ),
         )
         .child(el().h(1.).fill(p.line))
@@ -135,7 +137,8 @@ pub(crate) fn mcp(s: &State, p: Palette) -> El {
                     p.muted,
                 )
                 .grow(1.)
-                .min_w(0.),
+                .min_w(0.)
+                .wrap(),
             ),
         )
         .child(el().h(1.).fill(p.line))
@@ -147,12 +150,12 @@ pub(crate) fn mcp(s: &State, p: Palette) -> El {
                     p.muted,
                 )
                 .grow(1.)
-                .min_w(0.),
+                .min_w(0.)
+                .wrap(),
             ),
         );
     let mut content = col()
         .gap(14.)
-        .child(bold("MCP", 20., p.ink))
         .child(label(format!("127.0.0.1:{port}"), 12., p.muted).selectable(true))
         .child(capabilities)
         .child(label(s.tr(
@@ -180,10 +183,20 @@ pub(crate) fn mcp(s: &State, p: Palette) -> El {
     } else {
         s.tr("Copy JSON", "JSON 복사", "JSON をコピー")
     };
-    content = content
-        .child(group(p)
-            .child(mono(&config, 12.5, p.ink).wrap_anywhere().selectable(true)))
-        .child(button("copy-mcp", caption, p, move |s| s.copy(&config)))
+    let code = mono(&config, 12.5, p.ink).wrap_anywhere().selectable(true);
+    let client = settings::panel(p)
+        .child(settings::setting(
+            p,
+            s.tr(
+                "Client configuration",
+                "클라이언트 설정",
+                "クライアント設定",
+            ),
+            button("copy-mcp", caption, p, move |s| s.copy(&config)),
+        ))
+        .child(el().h(1.).fill(p.line))
+        .child(code);
+    content = content.child(client)
         .child(label(s.tr(
             "Merge this entry into a client that uses mcpServers. Copy it again if you move the app or change ports.",
             "mcpServers 형식을 쓰는 클라이언트의 기존 설정에 이 항목을 추가하세요. 앱을 옮기거나 포트를 바꾸면 다시 복사하세요.",

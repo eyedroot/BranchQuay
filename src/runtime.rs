@@ -16,6 +16,7 @@ use crate::{containers::Launch, engine::Engine, Project};
 struct Running {
     engine: Engine,
     child: Option<Child>,
+    gateway: Option<crate::gateway::Gateway>,
     runtime: String,
     path: PathBuf,
     resource: String,
@@ -345,13 +346,14 @@ impl Manager {
                     .split_first()
                     .context("process command is empty")?;
                 let mut command = Command::new(program);
-                crate::node::configure(p, &mut command, launch.ca)?;
+                crate::node::configure(p, &mut command, launch.ca, launch.url, directory.path())?;
                 command
                     .current_dir(&p.path)
                     .args(
                         args.iter()
                             .map(|arg| arg.replace("{port}", &port.to_string())),
                     )
+                    .envs(&launch.env)
                     .env("PORT", port.to_string())
                     .stdin(Stdio::null());
                 let mut options = OpenOptions::new();
@@ -416,6 +418,7 @@ impl Manager {
             Running {
                 engine: launch.engine.clone(),
                 child,
+                gateway: None,
                 runtime: p.runtime.clone(),
                 path: p.path.clone(),
                 resource,
@@ -427,6 +430,26 @@ impl Manager {
             },
         );
         Ok(port)
+    }
+
+    pub fn route(
+        &mut self,
+        p: &Project,
+        launch: &Launch,
+        shared: &std::sync::Arc<std::sync::Mutex<crate::State>>,
+    ) -> Result<()> {
+        let site = self
+            .running
+            .get_mut(&p.id)
+            .context("Missing source container")?;
+        site.gateway = Some(crate::gateway::Gateway::start(
+            launch,
+            p,
+            &site.resource,
+            &site.log,
+            shared,
+        )?);
+        Ok(())
     }
 
     pub fn detach(&mut self, id: &str) -> Option<Manager> {
@@ -566,6 +589,9 @@ impl Manager {
 
     pub fn port(&mut self, id: &str) -> Option<u16> {
         let running = self.running.get_mut(id)?;
+        if running.gateway.as_mut().is_some_and(|g| g.exited()) {
+            running.exited = true;
+        }
         if running.exited {
             return None;
         }
@@ -708,6 +734,7 @@ mod tests {
     fn container_logs_target_the_running_resource_and_compose_directory() {
         let dir = tempfile::tempdir().unwrap();
         let running = Running {
+            gateway: None,
             engine: Engine::default(),
             child: None,
             runtime: "compose".into(),
@@ -780,6 +807,8 @@ mod tests {
                     closing: &std::sync::atomic::AtomicBool::new(false),
                     url: "",
                     ca: None,
+                    gateway_ca: None,
+                    env: Default::default(),
                 },
             )
             .unwrap();

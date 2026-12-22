@@ -2,6 +2,8 @@
 
 BranchQuay is a local macOS development environment manager. It discovers apps and Git worktrees in folders you choose, runs trusted services on demand and gives each site a local address. This is a development preview.
 
+[Local HTTPS](#local-https) · [Supported frameworks and project types](#supported-frameworks-and-project-types) · [Custom commands](#project-file) · [Traffic and debugging](#traffic)
+
 ## Quick start
 
 Install Rust through rustup and the Xcode command line tools. The desktop project pins its Rust toolchain in `desktop/rust-toolchain.toml` and its [Rune](https://github.com/anomalyco/rune) revision in `desktop/Cargo.toml`. The first build downloads both. Install the runtimes and package dependencies your projects need separately. Docker and the Supabase CLI are optional.
@@ -16,18 +18,87 @@ Run `scripts/build-app.sh` for the locally signed release build in `target/relea
 
 The desktop window renders with Rune and Metal. It sends commands directly to the Rust engine, which also serves the CLI, MCP client and optional browser dashboard. The visible workspace receives traffic while another app has focus. Minimizing, hiding or fully covering the window pauses graph updates. Log reads pause on focus loss. Routing and connection tracking continue. Quitting stops project runtimes managed by this process and their tracking helpers. Standalone service instances retain their own lifecycle.
 
-The browser dashboard remains available at http://127.0.0.1:47831 while the app runs. For a browser-only session, quit the app first, run `target/debug/branchquay serve` and visit the same address. Run one server at a time. The dashboard uses plain HTTP on loopback. Project traffic uses HTTPS on the next port. To try plain HTTP for projects, use `branchquay serve --http`. To move both listeners use `--port 48000` on the server and each CLI command.
+The browser dashboard remains available at http://127.0.0.1:47831 while the app runs. For a browser-only session, quit the app first, run `target/debug/branchquay serve` and visit the same address. Run one server at a time. The dashboard uses plain HTTP on loopback.
 
-1. Click **+** in the sidebar or press **⌘O**. Choose a project folder in Finder and review the repositories, worktrees and apps. Use **Find more folders** to search one level deeper. **Add folder** registers the folder without starting its apps or granting trust. Use **Settings → Folders → Edit** to change an existing scan or **Enter path manually** to set an exact path and depth. Depth 0 checks just the selected directory and linked Git worktrees. Scans repeat every 15 seconds and skip hidden folders and common build directories.
+By default, BranchQuay tries local HTTPS on port 443 so sites can use addresses such as `https://studio.localhost`. If port 443 is busy or unavailable, the site address includes `:47832`. Restart BranchQuay after freeing port 443 to try again. For a custom dashboard port such as `--port 48000`, use the same option on the server and each CLI command. Sites then use the next port, 48001. Plain HTTP mode (`branchquay serve --http`) also uses the next port.
+
+1. Click **+** in the sidebar or press **⌘O**. Choose a project folder in Finder and review the repositories, worktrees and apps. Use **Find more folders** to search one level deeper. **Add folder** registers the folder without starting its apps or granting trust. Use **Settings → Project folders → Edit** to change an existing scan or **Enter path manually** to set an exact path and depth. Depth 0 checks just the selected directory and linked Git worktrees. Scans repeat every 15 seconds and skip hidden folders and common build directories.
 2. Select a site in the sidebar. Its controls appear beside the request list, below the graph. Select a dependency in the site panel to inspect it separately. Click the play button to review the selected site's commands and dependencies. Review the checkout and trust each dependency first. **Trust only** leaves the site stopped. **Trust and start** runs it. Trust permits execution as your account, including future edits at that path. A change to detected launch settings requires another review.
-3. Open the address in the site panel using a browser that resolves subdomains of localhost. BranchQuay generates a local certificate authority in `~/.config/branchquay` and leaves your system trust store unchanged. Test a URL using `curl --cacert ~/.config/branchquay/ca.pem URL`. Keep `ca.key` private. A request can start a trusted site and its dependencies.
+3. Open the address in the site panel using a browser that resolves subdomains of localhost. If the browser warns about an untrusted certificate, see [Local HTTPS](#local-https). A request can start a trusted site and its dependencies.
 4. Click the stop button before moving folders or editing stack definitions. Automatic stop defaults to 20 minutes. Use the toolbar timer to override the default or choose a timeout in the site panel. Click the timer beside a site to keep it running. Click again to return to the default. Active dependents keep their dependencies running.
 
 Set `BRANCHQUAY_HOME` to an absolute directory for a separate profile. Set `BRANCHQUAY_PORT` to change the desktop server port and the next port used for HTTPS. Use a distinct profile and two free ports for each simultaneous desktop session.
 
+## Local HTTPS
+
+BranchQuay creates a certificate authority (CA) for each profile. The server certificate covers `localhost` and the registered `*.localhost` site names. macOS trust is optional. To verify a single request without changing Keychain settings, run `curl --cacert ~/.config/branchquay/ca.pem URL` with the site's actual URL. Use the corresponding CA file if you set `BRANCHQUAY_HOME`.
+
+1. Open **Settings → Installation → Local HTTPS** in the desktop app. The status reflects macOS verification of the active server certificate.
+2. Choose **Install and trust…**. Check the SHA-256 fingerprint against the CA you created in this profile. You can display it with `openssl x509 -in ~/.config/branchquay/ca.pem -noout -fingerprint -sha256`.
+3. Confirm the change and approve the macOS prompt. Reload the site. Clients with their own trust stores may need separate configuration.
+
+This installs the public CA in the current user's login keychain for SSL. Trust applies to certificates signed by this CA, including certificates for other hosts if the private key is misused. Keep `ca.key` private and never share or commit it. Only trust profiles you control. Installing a CA and trusting a project to run code are separate decisions.
+
+**Renew certificate…** replaces the server certificate for new connections without restarting sites or changing the CA. BranchQuay issues a new 90-day certificate at startup, when the site names change, and during a scan with seven days or less remaining.
+
+**Remove trust…** removes the matching CA and its user trust settings from the login keychain. It leaves the profile files and other certificates intact. Remove trust before deleting the profile. The browser dashboard and MCP tools cannot change Keychain trust.
+
+## Supported frameworks and project types
+
+The folder preview shows what BranchQuay recognized. Review the proposed command before granting trust. Install the runtime and dependencies first. For a different entry point, a fixed port or an unlisted framework, define the command in [`branchquay.toml`](#project-file).
+
+### JavaScript and TypeScript
+
+BranchQuay checks `dependencies` and `devDependencies` in `package.json` in the order below. It runs the first available script in the order `dev`, `serve`, `start`. Next.js also has a default command when none of these scripts exists. The nearest lockfile or workspace marker selects pnpm, Yarn, Bun or npm. See [JavaScript workspaces](#javascript-workspaces) for monorepos and Node versions.
+
+| Framework or tool | Package marker | Launch behavior |
+| --- | --- | --- |
+| Next.js | `next` | Direct `next dev` commands use the assigned port and `--hostname localhost` with IPv4-first DNS. With no matching script, BranchQuay uses the local Next.js binary. Custom scripts receive `PORT`. |
+| Nuxt | `nuxt` | Passes `--port` and `--host 127.0.0.1` to the script. |
+| SvelteKit | `@sveltejs/kit` | Passes `--port` and `--host 127.0.0.1`. |
+| Astro | `astro` | Passes `--port` and `--host 127.0.0.1`. |
+| Angular | `@angular/core` | Passes `--port` and `--host 127.0.0.1`. |
+| NestJS | `@nestjs/core` | Runs the script. The app must listen on `PORT`. |
+| Express | `express` | Runs the script. The app must listen on `PORT`. |
+| Fastify | `fastify` | Runs the script. The app must listen on `PORT`. |
+| Vite | `vite` | Passes `--port` and `--host 127.0.0.1`. |
+| Vue CLI | `@vue/cli-service` | Passes `--port` to the script. |
+| Create React App | `react-scripts` | Runs the script with `PORT`. |
+| Other Node.js apps | A matching script without a package marker above | Runs the script with `PORT` and labels the app `node`. |
+
+For example, a React project with Vite appears as `vite`. The `react` and `vue` packages alone do not select a launch command.
+
+### Backend frameworks and other projects
+
+| Framework or project | Detection in the project directory | Default launch |
+| --- | --- | --- |
+| Laravel | `artisan` | `php artisan serve` on loopback. A [compatible PHP Dockerfile](#php-projects) selects Docker · Laravel automatically. |
+| Symfony | `bin/console` | `symfony server:start` with the assigned port. |
+| Django | `manage.py` | `manage.py runserver 127.0.0.1:{port}` using `.venv/bin/python` when present, otherwise `python3`. |
+| Ruby on Rails | `bin/rails` | `bin/rails server -p {port}` |
+| Rust | `Cargo.toml` | `cargo run`. The program must serve HTTP on `PORT`. |
+| Go | `go.mod` | `go run .`. The program must serve HTTP on `PORT`. |
+| Spring Boot via Maven | `pom.xml` | `spring-boot:run` with `server.port`. Prefers `./mvnw` over `mvn`. |
+| Spring Boot via Gradle | `build.gradle` or `build.gradle.kts` | `bootRun` with `server.port`. Prefers `./gradlew` over `gradle`. |
+| .NET | A `*.csproj` file | `dotnet run --urls http://127.0.0.1:{port}` |
+| FastAPI | `fastapi` in `pyproject.toml` or `requirements.txt` | `python -m uvicorn` with `app.main:app` if `app/main.py` exists, otherwise `main:app`. |
+| Flask | `flask` in either Python dependency file above | `flask run --port {port}` |
+| Static HTML | `index.html` | `python3 -m http.server` bound to loopback. |
+
+The Maven and Gradle rules assume Spring Boot based on the build filename. The Python dependency checks use a case-insensitive text match. Review the command if the file also describes tools, libraries or other servers.
+
+### Containers and discovery order
+
+1. Explicit [services](#project-file) replace automatic discovery in that directory and its descendants.
+2. For each remaining directory, BranchQuay checks Laravel, Symfony, Django and Rails first, then JavaScript and TypeScript, then the remaining rows of the backend table in order. For example, a Laravel app with Vite assets appears as Laravel.
+3. If there is no local launch command, BranchQuay prefers Compose (`compose.yaml`, `compose.yml`, `docker-compose.yaml` or `docker-compose.yml`) over `Dockerfile`. A single TCP port in the final Dockerfile stage's `EXPOSE` instructions supplies the container port. Set `port` explicitly for ambiguous images. See [site runtimes](#site-runtimes) for port mapping and runtime options.
+4. Local Supabase is detected separately from `supabase/config.toml` or `supabase/config.jsonc` and can appear alongside an app. It requires the Supabase CLI. Existing servers and Supabase Cloud links use an explicit `external` service.
+
 ## Desktop workspace
 
 The sidebar groups Git checkouts by repository. A single app appears under its branch. Expand a multi-app checkout to choose an app. Starting or stopping an app leaves it in place. Use **Running** to filter by status or select a site and click the star to add it to **Favorites**. Trust and execution are separate for each checkout. Search by name, branch, framework, path or domain.
+
+Collapse the sidebar with **⌘B** or drag its divider to the left. The list shows icons with status dots. Hover over a site to see its name, branch, domain and status. Click the icon to inspect the site without expanding the sidebar.
 
 Use **Traffic** to see the graph and requests together, **Requests** for a full-height request list and **Logs** for the selected site or service. Click a node or arrow to filter the list. Select a request to inspect it and highlight its route. Select the same row again to return to the site.
 
@@ -56,7 +127,7 @@ Use **Settings → Keyboard shortcuts** to reassign the site picker, settings, r
 
 ### Environment files
 
-Select **.env** on a trusted site. Choose `.env.local` or `.env` to edit, or `.env.example` to view the template. Click **Show** to reveal values. The editor hides them when the window loses focus. Closing with unsaved changes requires confirmation. Saving checks for changes on disk and refuses symlinks and files over 1 MiB. These file operations are available only inside the desktop app.
+Select **.env** on a trusted site to open and edit `.env` immediately. If it is missing, the editor opens `.env.local`. Switch files with the tabs, use ⌘F to find a value and ⌘S to save. The `.env.example` template is read-only. Click **Hide** before sharing your screen. Losing window focus also hides values until you click **Show**. Closing with unsaved changes requires confirmation. Saving checks for changes on disk and refuses symlinks and files over 1 MiB. These file operations are available only inside the desktop app.
 
 Each runtime controls the files it loads and their precedence. Saving does not inject values or restart a process. Restart the site or worker explicitly if its runtime requires that. Keep personal settings out of version control.
 
@@ -108,6 +179,28 @@ branchquay engine use auto
 branchquay runtime PROJECT_ID auto
 ```
 
+### Receiving worktree
+
+Select a project in the traffic graph or sidebar and use **Receiving worktree** in its detail panel. Choose another checkout, review the change and select **Switch**. Choose **Reset** and confirm to restore the original destination. Both panels show the same incoming domain. In the browser dashboard, select a graph node and open **Receiving worktree** or use the project details.
+
+The switch applies to every request that reaches BranchQuay for that domain, including requests from other sites and containers. The proxy preserves the browser address, Host, path, query and body. The request history records the requested domain and the worktree that actually responded. The receiving worktree also keeps its own address. Reload the page to start a new request. Existing connections can close when the previous site stops.
+
+Only managed web apps in different Git worktrees of the same repository, at the same relative path and with the same service key, are eligible. Trust both sites first. A worktree participates in one switch at a time. The receiving site uses its own environment and service connections. BranchQuay saves the choice in its profile and leaves both checkouts and their `.env` files alone.
+
+If the current site is running, BranchQuay waits for the new site to listen before switching and stopping the previous one. Startup failure leaves the previous site in place. Stop dependent services first if they require it. If both sites are stopped, the first request starts the chosen site. If the receiver disappears or loses trust, requests to the original domain fail until you restore the destination or review the site again.
+
+### Service connections
+
+Select a stopped site and expand **Service connections**. Changes apply to that checkout in the current BranchQuay profile. Review the new settings before granting trust again. BranchQuay leaves the project’s `.env` files intact.
+
+- **Environment defaults** leave the original host and port alone. Selecting the host machine overrides only the host, using `127.0.0.1` for a process or `host.docker.internal` for Docker.
+- Selecting a registered service also sets its published port. The available keys are `DB_HOST`, `REDIS_HOST`, `MONGO_HOST`, `MONGODB_HOST` and `MAIL_HOST`. Each uses the corresponding `_PORT` variable. Start the service first. Credentials and database names stay with the application.
+- Enable **Container HTTPS** on the calling Dockerfile or Docker · Laravel site to reach registered `https://*.localhost` sites. The destination must be trusted. BranchQuay starts it on demand. The traffic view shows the caller, requested host and response. Compose and Supabase retain their own networking.
+
+Container HTTPS requires a local `nginx:stable-alpine` image with the stream module and a Docker engine that can reach the Mac through `host.docker.internal`. Run `docker pull nginx:stable-alpine` in that engine if needed. The relay shares the caller’s network namespace, listens on loopback at 443 and the current HTTPS port, and forwards TLS to BranchQuay. Leave these ports free inside the caller. Only the public profile CA is added to the container’s trust bundle. Clients with separate certificate stores may require additional configuration.
+
+For example, enable **Container HTTPS** on a Laravel API that calls a local billing service. If billing connects to a PostgreSQL instance published on the Mac, choose `host.docker.internal` for its `DB_HOST` and keep the existing database port. For supported Artisan versions, connections use `--no-reload` so the HTTP child inherits the settings. Restart the site after editing its environment.
+
 ### PHP projects
 
 For an app with `artisan` and a Dockerfile whose final stage inherits the official PHP image, **Automatic** selects **Docker · Laravel**. Review the base image and command before starting. BranchQuay builds a development image from the PHP stages, keeps extension and PHP configuration steps, and skips application copies, Composer installation and production startup commands. On ARM64, it can omit a separate Alpine glibc locale installation for x86. The checkout must already contain `vendor/autoload.php`. A failed build never switches to the host PHP interpreter.
@@ -122,7 +215,11 @@ Choose an app inside a workspace. Detection skips recognized workspace-wide task
 
 Numeric Node pins in `devEngines.runtime`, `volta.node`, `.node-version` and `.nvmrc` are checked from the app up to the workspace or checkout root. BranchQuay uses a matching local mise or nvm installation, or a matching Node on PATH. It does not download Node or change your shell configuration.
 
+BranchQuay launches Next.js with the host name `localhost` so internal rewrites keep the same origin when Next.js normalizes loopback addresses. A temporary Node preload tags server-side Undici requests to local sites on the same scheme and port. BranchQuay uses that tag for traffic attribution and strips it before forwarding.
+
 ### Startup and diagnostics
+
+Starting sites appear in the graph before their first request. The sidebar, selected site panel and status bar show startup activity. A failed start leaves an indicator on the site and its graph card. Select the site and open **Logs** to inspect the last attempt.
 
 The request proxy and both user interfaces share one launch operation per cold start. Background workers do not need a web port. External services are registered by address and Supabase reports its status through its CLI. Managed web processes and containers must open their assigned port. Compose waits for its services and checks the published address. Bind the web port to `127.0.0.1` and connect that service to a network with host access. Databases may stay on internal networks. Inspect the project panel and **Logs** if startup fails. A reachable port does not guarantee that every application route succeeds.
 
@@ -180,17 +277,27 @@ The default runtime for a service declared in this file is `process`. The manage
 | supabase | Checks CLI status, starts a missing local stack and attaches to an existing one. Only stacks started here are stopped. Configure distinct project IDs and ports yourself for isolated worktrees. |
 | external | Records an external dependency. With a port it forwards to an existing loopback service. With project_ref it links to the Supabase Cloud dashboard. No remote credentials, provisioning, migrations or health checks. |
 
-Discovery uses project markers and scripts for Next.js, Vite, Nuxt, SvelteKit, Astro, Angular, NestJS, Express, Fastify, other Node apps, Laravel, Symfony, Django, FastAPI, Flask, Rails, Go, Rust, Maven/Gradle, .NET, static HTML, Docker and Supabase. These are launch suggestions. Override nonstandard entry points, frameworks with host restrictions, workers or port settings in the project file.
-
 ## Traffic
 
-The local engine keeps 80 HTTP requests and TCP connections in memory by default. Under **Settings → Flow & requests**, increasing the initial row count above 80 also increases the history limit, up to 300. The status bar shows counts from this rolling history. **Pause** holds the displayed list and its request details while the proxy continues collecting new traffic. The desktop retains references to at most one paused list, even when its requests have left the live history. Resume to show new rows or clear history to discard both lists.
+The local engine keeps the last 80 events in memory by default, including HTTP requests, failed local TLS handshakes and observed TCP connections. Under **Settings → Flow & requests**, increasing the initial row count above 80 also increases the history limit, up to 300. The status bar shows counts from this rolling history. **Pause** holds the displayed list and its request details while the proxy continues collecting new traffic. The desktop retains references to at most one paused list, even when its requests have left the live history. Resume to show new rows or clear history to discard both lists.
 
-On desktop, blue arrows indicate HTTP and green arrows indicate direct TCP connections. A red route includes a failed request. Orange indicates a mean completed HTTP duration of at least 500 ms. Dashed lines show configured dependencies without matching traffic. Hover over a route to read its statistics. The browser dashboard uses blue dashes for direct TCP. Zoom with the wheel or the graph controls and pan by dragging the background or minimap.
+On desktop, blue arrows indicate HTTP and green arrows indicate direct TCP connections. A red route includes a failed request. Orange indicates a mean completed HTTP duration of at least 500 ms. Dashed lines show configured dependencies without matching traffic. Hover over a route to read its statistics. The browser dashboard uses blue dashes for direct TCP. Zoom with the wheel or the graph controls. Drag the background to pan even when all nodes fit. Larger graphs also have a draggable minimap. Select **Fit** to recenter the graph. The desktop grid is on by default. Change it under **Settings → Flow & requests → Show graph grid**.
 
 Moving dots show new traffic. Each dot reflects the individual request or connection it represents, so a successful HTTP request can move in blue along a red route with earlier failures. Bursts on a route share dots. Use the request list for exact counts and timings. The desktop displays up to 3 dots per route and 24 in total. Motion stops when the graph is hidden, display is paused or no new requests arrive. The app respects Reduce Motion on macOS and the motion preference in Settings.
 
-Combine search terms such as `method:post status:5xx path:/orders`, `from:web to:api duration:>500ms` or `type:db port:5432`. Regular text also matches methods, paths, endpoints, protocols, ports and status codes. The export button saves matching summaries as local JSON. Paths can contain private data. Exports omit headers, query strings, bodies and span data.
+### Failed requests and destination domains
+
+When several worktrees serve the same route, select a node and choose **Failed**. The desktop graph shows the most recent failed destination in the retained history. Select a request to see the host and port used at the time, even if the site has stopped or its address has changed. Hover over a shortened address to see it in full.
+
+| What you see | What happened |
+| --- | --- |
+| 502 with a proxy error | No site matched the HTTP host, the site could not start, or the proxy could not reach its upstream. The overview identifies the stage. |
+| HTTP error from the app | The upstream returned an error response. Inspect the response and application logs. |
+| TLS connection failure | The client supplied a local `*.localhost` server name and the handshake failed before HTTP. There is no HTTP status, path or body. |
+
+BranchQuay can only identify traffic that reaches its listener. A DNS failure, a connection to a different proxy or a TLS failure before the client sends a server name cannot be attributed to a domain here.
+
+Combine desktop search terms such as `host:api status:5xx`, `type:tls host:studio`, `method:post path:/orders`, `from:web to:api duration:>500ms` or `type:db port:5432`. Regular text also matches methods, paths, hosts, endpoints, protocols, ports and status codes. The export button saves matching summaries as local JSON. Paths and hostnames can contain private data. Exports omit headers, query strings, bodies and span data.
 
 The inspector keeps the last received details of a selected request if it leaves the history. Pin one completed HTTP request, select another and open **Compare** to inspect differences in status, timing, headers and captured JSON. The pinned record lasts until you replace it, unpin it, clear the history or quit. The **Related** tab lists nearby requests with the same destination, method and path. These matches do not establish causality.
 
@@ -233,8 +340,11 @@ cargo build --locked
 python3 tests/smoke.py
 python3 tests/services.py
 python3 tests/traffic.py
+python3 tests/worktree_routes.py
 python3 tests/swagger.py
 ```
+
+For a real rewrite check, set `NEXT_MODULES` to a directory containing Next.js 16, React and React DOM, then run `python3 tests/next_rewrite.py`. With Docker, `php:8.4-cli` and `nginx:stable-alpine` available, run `python3 tests/docker_connections.py` to exercise trusted and rejected requests, certificate checks and cleanup.
 
 ### Desktop checks
 
@@ -247,7 +357,11 @@ BRANCHQUAY_PORT=49863 python3 tests/desktop.py
 (cd desktop && CARGO_TARGET_DIR=../target cargo build --locked --features preview)
 BRANCHQUAY_PREVIEW_PORT=49861 python3 tests/rune_workspace.py
 BRANCHQUAY_PREVIEW_PORT=49861 python3 tests/rune_engine.py
+BRANCHQUAY_PREVIEW_PORT=49861 python3 tests/rune_connections.py
+BRANCHQUAY_PREVIEW_PORT=49861 python3 tests/rune_routes.py
+BRANCHQUAY_PREVIEW_PORT=49861 python3 tests/rune_startup.py
 BRANCHQUAY_PREVIEW_PORT=49861 python3 tests/rune_live.py
+BRANCHQUAY_PREVIEW_PORT=49861 python3 tests/rune_certificates.py
 BRANCHQUAY_PREVIEW_PORT=49861 python3 tests/rune_debugging.py
 python3 tests/rune_geometry.py
 ```
@@ -268,7 +382,7 @@ BRANCHQUAY_PREVIEW_PORT=49861 TEST_REDIS=1 TEST_SERVICE_TRAFFIC=1 python3 tests/
 
 ### Browser and integration checks
 
-With Chrome installed and playwright-core available to Node, run `node tests/dashboard.cjs`, `node tests/flow.cjs` and `node tests/visibility.cjs` for UI coverage.
+With Chrome installed and playwright-core available to Node, run `node tests/dashboard.cjs`, `node tests/flow.cjs`, `node tests/worktree_dashboard.cjs` and `node tests/visibility.cjs` for UI coverage.
 
 Run `node tests/swagger-ui.cjs` with `swagger-ui-dist` available to Node or set `SWAGGER_UI_DIST` to a directory containing `swagger-ui-bundle.js`. Set `CHROME_PATH` to use a specific Chromium executable. This test serves a local Swagger UI, executes a request with a query parameter and checks both the upstream request and the recorded traffic.
 

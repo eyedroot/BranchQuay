@@ -190,6 +190,7 @@ fn walk(
                     service.runtime.as_deref().unwrap_or("process"),
                     &[],
                 );
+                project.service_key = Some(key.clone());
                 if let Some(reference) = service.project_ref {
                     anyhow::ensure!(
                         project.runtime == "external"
@@ -747,7 +748,7 @@ fn local_project(path: &Path) -> Option<Project> {
                 if safe {
                     cleaned.extend([
                         "--hostname".into(),
-                        "127.0.0.1".into(),
+                        "localhost".into(),
                         "--port".into(),
                         "{port}".into(),
                     ]);
@@ -784,7 +785,7 @@ fn local_project(path: &Path) -> Option<Project> {
                 ) {
                     command.extend(["--host", "127.0.0.1"]);
                 } else if framework == "nextjs" {
-                    command.extend(["--hostname", "127.0.0.1"]);
+                    command.extend(["--hostname", "localhost"]);
                 }
             }
             return Some(new_project(path, &name, framework, "process", &command));
@@ -949,7 +950,7 @@ mod tests {
                 "node_modules/.bin/next",
                 "dev",
                 "--hostname",
-                "127.0.0.1",
+                "localhost",
                 "--port",
                 "{port}",
             ];
@@ -969,7 +970,7 @@ mod tests {
                 "dev",
                 "--turbo",
                 "--hostname",
-                "127.0.0.1",
+                "localhost",
                 "--port",
                 "{port}"
             ]

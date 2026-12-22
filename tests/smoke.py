@@ -3,6 +3,7 @@ import os
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -53,13 +54,55 @@ runtime = "external"
         cli("scan")
         assert certificate() == initial
         cli("add",app,"1")
-        assert certificate() != initial
+        refreshed = certificate()
+        assert refreshed != initial
         projects = {p["name"]:p for p in cli("state")["projects"]}
         web = projects["web"]
+        if sys.platform == "darwin":
+            leaf = root / "server.der"
+            leaf.write_bytes(refreshed)
+            subprocess.run([
+                "/usr/bin/security", "verify-cert", "-L", "-N", "-p", "ssl",
+                "-n", web["domain"], "-c", leaf, "-r", root / "home/ca.pem",
+            ], check=True, stdout=subprocess.DEVNULL)
         data = projects["data"]["id"]
         def visit():
             return curl("--cacert",root/"home/ca.pem","--resolve",f"{web['domain']}:{port+1}:127.0.0.1",web["url"])
         assert "unavailable" in visit()
+        context = ssl.create_default_context(cafile=str(root / "home/ca.pem"))
+        try:
+            with socket.create_connection(("127.0.0.1", port + 1), 3) as raw:
+                with context.wrap_socket(raw, server_hostname="missing.localhost"):
+                    raise AssertionError("Unknown hostname unexpectedly trusted")
+        except ssl.SSLCertVerificationError:
+            pass
+        for _ in range(50):
+            tls_events = [e for e in cli("state")["events"] if e.get("kind") == "tls"]
+            if tls_events:
+                break
+            time.sleep(.05)
+        assert len(tls_events) == 1
+        event = tls_events[0]
+        assert event["request_host"] == f"missing.localhost:{port + 1}"
+        assert event["proxy_error"] == "tls_handshake" and event["complete"]
+        assert event.get("status") is None and event.get("path") is None
+        assert not any(p["running"] for p in cli("state")["projects"])
+        untrusted = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        try:
+            with socket.create_connection(("127.0.0.1", port + 1), 3) as raw:
+                with untrusted.wrap_socket(raw, server_hostname=web["domain"]):
+                    raise AssertionError("Untrusted CA unexpectedly accepted")
+        except ssl.SSLCertVerificationError:
+            pass
+        for _ in range(50):
+            tls_events = [e for e in cli("state")["events"] if e.get("kind") == "tls"]
+            if len(tls_events) == 2:
+                break
+            time.sleep(.05)
+        assert len(tls_events) == 2
+        assert tls_events[0]["to"] == web["id"]
+        assert tls_events[0]["request_host"] == f"{web['domain']}:{port + 1}"
+        assert not any(p["running"] for p in cli("state")["projects"])
         cli("trust",web["id"])
         assert "unavailable" in visit()
         cli("trust",data)

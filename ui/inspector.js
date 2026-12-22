@@ -41,6 +41,13 @@ const inspector = (() => {
       connectionState: "State at observation",
       sourceIp: "Source IP",
       targetIp: "Destination IP",
+      destinationHost: "Requested host",
+      failureStage: "Failure",
+      unknown_site: "No registered site",
+      start_failed: "Site failed to start",
+      upstream_unreachable: "Upstream connection failed",
+      tls_handshake: "TLS handshake failed",
+      tls_name_mismatch: "TLS destination mismatch",
     },
     ko: {
       title: "요청 상세",
@@ -83,6 +90,13 @@ const inspector = (() => {
       connectionState: "관측 당시 상태",
       sourceIp: "출발 IP",
       targetIp: "대상 IP",
+      destinationHost: "요청 호스트",
+      failureStage: "실패 단계",
+      unknown_site: "등록된 사이트 없음",
+      start_failed: "사이트 시작 실패",
+      upstream_unreachable: "업스트림 연결 실패",
+      tls_handshake: "TLS 연결 실패",
+      tls_name_mismatch: "TLS 연결 주소와 요청 호스트 불일치",
     },
     ja: {
       title: "リクエスト詳細",
@@ -124,6 +138,13 @@ const inspector = (() => {
       connectionState: "観測時の状態",
       sourceIp: "送信元 IP",
       targetIp: "宛先 IP",
+      destinationHost: "リクエストホスト",
+      failureStage: "失敗段階",
+      unknown_site: "登録済みサイトなし",
+      start_failed: "サイト起動失敗",
+      upstream_unreachable: "接続先に接続できません",
+      tls_handshake: "TLS接続に失敗",
+      tls_name_mismatch: "TLS 接続先とリクエスト先の不一致",
     },
   };
   const text = (key) => strings[lang]?.[key] || strings.en[key] || key;
@@ -142,7 +163,8 @@ const inspector = (() => {
   }
   function name(id) {
     return (
-      state.projects.find((project) => project.id === id)?.name || id || "—"
+      state.projects.find((project) => project.id === id)?.name ||
+      (id?.startsWith("unrouted:") ? id.slice(9) : id) || "—"
     );
   }
   function button(label, callback, className) {
@@ -172,7 +194,10 @@ const inspector = (() => {
     let base;
     try {
       base = new URL(target?.url);
-      if (!["http:", "https:"].includes(base.protocol)) throw Error();
+      if (!["http:", "https:"].includes(base.protocol) || !base.hostname.endsWith(".localhost"))
+        return null;
+      if (data.request_host && new URL(`${data.request_scheme}://${data.request_host}`).origin !== base.origin)
+        return null;
     } catch {
       return null;
     }
@@ -192,11 +217,13 @@ const inspector = (() => {
     const header = el("div", undefined, "inspector-head");
     const title = el("div", undefined, "inspector-heading");
     title.append(
-      el("h2", text(item?.kind === "tcp" ? "connection" : "title")),
+      el("h2", text(item?.kind === "tcp" || item?.kind === "tls" ? "connection" : "title")),
       el(
         "p",
         item
-          ? item.kind === "tcp"
+          ? item.kind === "tls"
+            ? `TLS · ${item.request_host || "—"}`
+            : item.kind === "tcp"
             ? `${item.protocol || "TCP"} :${item.port}`
             : `${item.method} ${item.path}`
           : " ",
@@ -207,6 +234,19 @@ const inspector = (() => {
     close.setAttribute("aria-label", text("close"));
     header.append(title, close);
     panel.append(header);
+    if (item?.kind === "tls") {
+      const body = el("div", undefined, "inspector-content");
+      body.append(section(text("connection"), [
+        [text("time"), item.at ? new Date(item.at).toLocaleString(lang) : "—"],
+        [text("from"), name(item.from)],
+        [text("to"), name(item.to)],
+        [text("destinationHost"), item.request_host],
+        [text("port"), item.port],
+        [text("failureStage"), text("tls_handshake")],
+      ]));
+      panel.append(body);
+      return;
+    }
     if (item?.kind === "tcp") {
       const body = el("div", undefined, "inspector-content");
       body.append(
@@ -295,6 +335,8 @@ const inspector = (() => {
           ],
           [text("from"), name(data.from)],
           [text("to"), name(data.to)],
+          ...(data.request_host ? [[text("destinationHost"), data.request_host]] : []),
+          ...(data.proxy_error ? [[text("failureStage"), text(data.proxy_error)]] : []),
           [
             text("size"),
             `${data.request_bytes ?? 0} B → ${data.response_bytes ?? 0} B`,
@@ -302,7 +344,8 @@ const inspector = (() => {
         ]),
       );
       body.append(section(text("query"), data.query));
-      if (data.error) body.append(el("p", data.error, "inspector-error"));
+      if (data.error && !data.proxy_error)
+        body.append(el("p", data.error, "inspector-error"));
       const curl = safeCurl(data);
       const copy = button(
         text("copy"),

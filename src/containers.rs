@@ -14,6 +14,8 @@ pub(crate) struct Launch<'a> {
     pub closing: &'a AtomicBool,
     pub url: &'a str,
     pub ca: Option<&'a Path>,
+    pub env: std::collections::BTreeMap<String, String>,
+    pub gateway_ca: Option<std::sync::Arc<[u8]>>,
 }
 
 impl Launch<'_> {
@@ -191,8 +193,15 @@ fi"#;
         let php = matches!(p.runtime.as_str(), "docker-php" | "docker-php-mix");
         let cidfile = log.with_extension("cid");
         let mut run = engine.command();
-        run.args(["run", "--cidfile"]).arg(&cidfile).args([
-            "-d",
+        if self.gateway_ca.is_some() {
+            run.arg("create");
+        } else {
+            run.args(["run", "-d"]);
+        }
+        for (key, value) in &self.env {
+            run.args(["--env", &format!("{key}={value}")]);
+        }
+        run.arg("--cidfile").arg(&cidfile).args([
             "--name",
             resource,
             "--label",
@@ -283,10 +292,19 @@ fi"#;
             .args(["-t", &image, "."]);
         self.execute(&mut build, log, "Docker build")?;
         let digest = fs::read_to_string(iid)?;
+        if let Some(ca) = &self.gateway_ca {
+            crate::gateway::prepare_trust(&mut run, dir, ca)?;
+        }
         run.arg(digest.trim());
         if php {
             run.args(p.command.iter().skip(1));
         }
-        self.run(&mut run, log, "Docker run", &cidfile)
+        let id = self.run(&mut run, log, "Docker run", &cidfile)?;
+        if self.gateway_ca.is_some() {
+            crate::gateway::start_with_trust(self, &id, dir, log).inspect_err(|_| {
+                let _ = self.engine.command().args(["rm", "-f", &id]).output();
+            })?;
+        }
+        Ok(id)
     }
 }

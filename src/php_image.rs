@@ -203,6 +203,20 @@ pub(crate) fn derive(production: &str, arm64: bool) -> anyhow::Result<String> {
                 );
                 continue;
             }
+            // Composer is normally copied from a build stage we omit. Keep mixed RUN steps intact.
+            if key == "RUN" {
+                let mut words = text.split_whitespace().skip(1);
+                if matches!(
+                    (words.next(), words.next(), words.next()),
+                    (
+                        Some("composer" | "/usr/local/bin/composer" | "/usr/bin/composer"),
+                        Some("--version" | "-V"),
+                        None
+                    )
+                ) {
+                    continue;
+                }
+            }
             let mut php_config =
                 key == "RUN" && lower.contains("/usr/local/etc/php") && !lower.contains("/var/www");
             if matches!(key.as_str(), "COPY" | "ADD") {
@@ -362,6 +376,17 @@ pub(crate) fn documentation_path(path: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_standalone_composer_version_checks_with_the_unused_build_tool() {
+        let input = "FROM php:8.2-fpm-alpine\nCOPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer\nRUN composer --version\nRUN /usr/local/bin/composer -V\nRUN docker-php-ext-install pdo_pgsql\nCOPY . .\nRUN composer install\n";
+        assert_eq!(
+            derive(input, false).unwrap(),
+            "FROM php:8.2-fpm-alpine\nRUN docker-php-ext-install pdo_pgsql\n"
+        );
+        let mixed = "FROM php:8.2\nRUN composer --version && docker-php-ext-install bcmath\n";
+        assert_eq!(derive(mixed, false).unwrap(), mixed);
+    }
 
     #[test]
     fn derives_inherited_php_and_excludes_application() {

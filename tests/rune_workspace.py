@@ -9,7 +9,7 @@ from pathlib import Path
 
 from rune_live import PORT, Desktop, api
 
-from desktop import check_ports, wait_until
+from desktop import check_ports, site_address, wait_until
 
 
 def key(app, name, *, command=False, shift=False):
@@ -79,18 +79,15 @@ def check_controls(app, home, root):
     wait_until(lambda: project(site_id)["trusted"], 5)
     assert not project(site_id)["running"]
     app.tap("open-env")
-    app.expect("env-show")
+    app.expect("env-content")
     app.expect("env-location")
     assert str(root) in str(app.elements())
-    assert not app.has("env-content")
-    app.tap("env-show")
-    app.tap("env-content")
     enter(app, "WORKSPACE_DEMO=one")
     key(app, "s", command=True)
     saved = root / ".env.local"
     wait_until(lambda: saved.exists() and saved.read_text() == "WORKSPACE_DEMO=one", 6)
-    wait_until(lambda: not app.has("env-content"), 5)
-    app.tap("env-show")
+    wait_until(lambda: not app.has("env-save-row"), 5)
+    app.expect("env-content")
     key(app, "f", command=True)
     enter(app, "WORKSPACE_DEMO")
     key(app, "Enter")
@@ -100,6 +97,47 @@ def check_controls(app, home, root):
     app.tap("env-discard")
     assert fields["env-content"]["text"] == "UNSAVED=one"
     assert fields["env-search"]["rect"][2] >= 180
+    assert saved.read_text() == "WORKSPACE_DEMO=one"
+    dotenv = root / ".env"
+    content = "".join(f"DEMO_{i}=value_{i}\n" for i in range(200))
+    dotenv.write_text(content)
+    app.tap("open-env")
+    app.expect("env-content")
+    app.expect("env-scroll")
+    key(app, "f", command=True)
+    enter(app, "value_199")
+    key(app, "Enter")
+
+    def last_match_visible():
+        rows = {item.get("key"): item for item in app.elements()}
+        _, y, _, height = rows["env-content"]["rect"]
+        _, top, _, viewport = rows["env-scroll"]["rect"]
+        return rows["env-content"]["focused"] and y + height <= top + viewport + 48
+
+    wait_until(last_match_visible, 3)
+    enter(app, "수정")
+    app.tap("env-save")
+    wait_until(lambda: dotenv.read_text() == content.replace("value_199", "수정"), 6)
+    app.expect("env-content")
+    app.tap("env-show")
+    assert not app.has("env-content") and "value_198" not in str(app.elements())
+    app.tap("env-show")
+    app.expect("env-content")
+    example = root / ".env.example"
+    example.write_text("SAMPLE=template\n")
+    app.tap("env-.env.example")
+    wait_until(lambda: "SAMPLE=template" in str(app.elements()), 5)
+    key(app, "f", command=True)
+    enter(app, "template")
+    key(app, "Enter")
+    enter(app, "changed")
+    key(app, "s", command=True)
+    assert not app.has("env-save")
+    assert "SAMPLE=template" in str(app.elements())
+    assert example.read_text() == "SAMPLE=template\n"
+    app.tap("env-.env")
+    wait_until(lambda: "value_198" in str(app.elements()), 5)
+    app.tap("env-close")
     assert saved.read_text() == "WORKSPACE_DEMO=one"
     app.tap("project-action")
     wait_until(lambda: project(site_id)["running"], 5)
@@ -112,14 +150,16 @@ def check_controls(app, home, root):
     app.tap("close-log")
     app.tap(f"worker-toggle-{job_id}")
     wait_until(lambda: not project(job_id)["running"], 8)
+    url = site_address(parent, PORT)
     client = http.client.HTTPSConnection(
         "localhost",
-        PORT + 1,
+        url.port or 443,
         timeout=6,
         context=ssl.create_default_context(cafile=str(home / "ca.pem")),
     )
     try:
-        client.request("GET", "/", headers={"Host": f"worker.localhost:{PORT + 1}"})
+        worker_host = "worker.localhost" + (f":{url.port}" if url.port else "")
+        client.request("GET", "/", headers={"Host": worker_host})
         response = client.getresponse()
         assert response.status >= 400
         response.read()

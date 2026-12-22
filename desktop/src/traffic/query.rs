@@ -51,6 +51,7 @@ fn term_matches(e: &Value, snapshot: &Value, term: &str) -> bool {
     match key {
         "method" => string(e, key).eq_ignore_ascii_case(value),
         "path" => contains(string(e, key), value),
+        "host" => contains(string(e, "request_host"), value),
         "from" | "to" => {
             contains(endpoint(e, key == "from", snapshot), value) || contains(string(e, key), value)
         }
@@ -69,7 +70,7 @@ fn term_matches(e: &Value, snapshot: &Value, term: &str) -> bool {
                     .is_some_and(|ms| duration(ms, value))
         }
         "type" => match value {
-            "http" => !tcp(e),
+            "http" => !tcp(e) && !super::tls(e),
             "tcp" => tcp(e),
             "db" => Filter::Database.accepts(e),
             _ => string(e, "protocol").eq_ignore_ascii_case(value),
@@ -78,9 +79,16 @@ fn term_matches(e: &Value, snapshot: &Value, term: &str) -> bool {
             .as_u64()
             .is_some_and(|port| value.parse::<u64>().ok() == Some(port)),
         _ => {
-            ["method", "path", "protocol", "source_name", "target_name"]
-                .iter()
-                .any(|k| contains(string(e, k), term))
+            [
+                "method",
+                "path",
+                "protocol",
+                "source_name",
+                "target_name",
+                "request_host",
+            ]
+            .iter()
+            .any(|k| contains(string(e, k), term))
                 || ["status", "port"]
                     .iter()
                     .any(|k| e[k].as_u64().is_some_and(|v| v.to_string().contains(term)))
@@ -126,6 +134,17 @@ mod tests {
         ] {
             assert!(!matches(&e, &snapshot, q), "{q}");
         }
+    }
+    #[test]
+    fn finds_failed_request_by_original_host() {
+        let e = json!({"request_host":"api.localhost:47832", "status":502, "method":"GET"});
+        assert!(matches(
+            &e,
+            &Value::Null,
+            "host:API.localhost:47832 status:5xx"
+        ));
+        assert!(matches(&e, &Value::Null, "api.localhost"));
+        assert!(!matches(&e, &Value::Null, "host:other.localhost"));
     }
     #[test]
     fn database_connections_have_no_http_duration() {

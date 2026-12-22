@@ -1,3 +1,4 @@
+mod routes;
 use crate::{Page, State, design::*, environment, settings};
 use rune::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
 use rune::{Color, El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, spacer, text};
@@ -27,6 +28,8 @@ pub(crate) struct Projects {
     depth: usize,
     removing: Option<String>,
     log: Option<Log>,
+    connections_open: bool,
+    route_pending: Option<routes::Change>,
 }
 
 impl Default for Projects {
@@ -39,6 +42,8 @@ impl Default for Projects {
             depth: 2,
             removing: None,
             log: None,
+            connections_open: false,
+            route_pending: None,
         }
     }
 }
@@ -82,9 +87,10 @@ impl Projects {
     }
     pub fn dismiss(&mut self) {
         self.removing = None;
+        self.route_pending = None;
     }
     pub fn escape(&mut self) -> bool {
-        self.removing.take().is_some()
+        self.route_pending.take().is_some() || self.removing.take().is_some()
     }
 }
 
@@ -153,6 +159,9 @@ enum Entry {
 }
 impl Entry {
     fn height(&self, s: &State) -> f32 {
+        if s.layout.collapsed {
+            return if s.layout.dense { 36. } else { 40. };
+        }
         let extra = s.layout.font_size.saturating_sub(13) as f32;
         match self {
             Self::Heading(..) if s.layout.dense => 25. + extra,
@@ -184,7 +193,10 @@ fn entries(s: &State, compact: bool) -> Vec<Entry> {
     for (index, site) in sites(s).iter().enumerate() {
         if site["worker_of"].is_string()
             || !matches_query(site, &query)
-            || (s.projects.filter == Filter::Running && site["running"] != true)
+            || (s.projects.filter == Filter::Running
+                && site["running"] != true
+                && site["starting"] != true
+                && site["stopping"] != true)
             || (s.projects.filter == Filter::Favorites
                 && !s.layout.favorites.contains(string(site, "id")))
         {
@@ -308,13 +320,26 @@ pub fn row_offset(s: &State, id: &str) -> f32 {
         .sum()
 }
 
-fn short_status(s: &State, site: &Value) -> String {
+pub(crate) fn site_authority(site: &Value) -> &str {
+    let url = string(site, "url");
+    url.strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or_else(|| string(site, "domain"))
+}
+
+pub(crate) fn startup_status(s: &State, p: Palette, site: &Value) -> Option<(&'static str, Color)> {
     if site["stopping"] == true {
-        return s.tr("Stopping", "종료 중", "停止中").into();
+        Some((s.tr("Stopping", "종료 중", "停止処理中"), p.orange))
+    } else if site["starting"] == true {
+        Some((s.tr("Starting", "시작 중", "起動中"), p.orange))
+    } else if site["running"] != true && !string(site, "startup_error").is_empty() {
+        Some((s.tr("Failed", "시작 실패", "起動失敗"), p.red))
+    } else {
+        None
     }
-    if site["starting"] == true {
-        return s.tr("Starting", "시작 중", "起動中").into();
-    }
+}
+
+fn short_status(s: &State, site: &Value) -> String {
     if site["running"] != true {
         return s.tr("Stopped", "꺼짐", "停止中").into();
     }
@@ -409,13 +434,9 @@ fn entry_view(s: &State, p: Palette, entry: &Entry, compact: bool) -> El {
     };
     let selected = s.traffic.node() == Some(&node);
     let running = v["running"] == true || v["status"] == "running";
+    let phase = startup_status(s, p, v);
     let branch = string(v, "branch");
     let name = string(v, "name");
-    let title = if !service && !branch.is_empty() && single && !compact {
-        branch
-    } else {
-        name
-    };
     let (glyph, tone) = symbol(v, service);
     let logo = if service {
         crate::technology::logo(string(v, "kind"), 20., p.dark, 1.)
@@ -430,29 +451,50 @@ fn entry_view(s: &State, p: Palette, entry: &Entry, compact: bool) -> El {
             el().absolute(14., 14.)
                 .size(9., 9.)
                 .radius(5.)
-                .fill(if running {
-                    p.green
-                } else {
-                    Color::srgb(0x838ca3)
-                })
+                .fill(phase.map_or_else(
+                    || {
+                        if running {
+                            p.green
+                        } else {
+                            Color::srgb(0x838ca3)
+                        }
+                    },
+                    |(_, color)| color,
+                ))
                 .border(1.4, p.card),
         );
     let tip = if service {
         format!("{name} · 127.0.0.1:{}", v["port"])
+    } else if compact {
+        let domain = string(v, "domain");
+        let status = phase.map_or_else(|| short_status(s, v), |(text, _)| text.into());
+        [name, branch, domain, &status]
+            .into_iter()
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
     } else {
-        format!(
+        let mut tip = format!(
             "{} · {}\n{}\n{}\n{}",
             name,
             string(v, "framework"),
             branch,
             string(v, "domain"),
             string(v, "path")
-        )
+        );
+        if let Some((status, _)) = phase {
+            tip.push('\n');
+            tip.push_str(status);
+        }
+        tip
     };
+    let height = entry.height(s);
+    let card_height = height - if compact || s.layout.dense { 4. } else { 6. };
     let mut body = if compact {
-        col().center().gap(3.)
+        control_row().center().h(card_height)
     } else {
         control_row()
+            .h(card_height - 1.)
             .pl(if !service && !string(v, "repository_path").is_empty() {
                 if single { 14. } else { 25. }
             } else {
@@ -462,7 +504,6 @@ fn entry_view(s: &State, p: Palette, entry: &Entry, compact: bool) -> El {
     };
     body = body
         .key(entry.key(s))
-        .h(entry.height(s) - if s.layout.dense { 5. } else { 7. })
         .grow(1.)
         .min_w(0.)
         .role("button")
@@ -475,19 +516,19 @@ fn entry_view(s: &State, p: Palette, entry: &Entry, compact: bool) -> El {
             s.finish_action(tx);
         })
         .child(img);
-    if compact {
-        let short = if service || branch.is_empty() {
-            title
-        } else {
+    if !compact {
+        let title = if !service && !branch.is_empty() && single {
             branch
+        } else {
+            name
         };
-        body = body.child(label(short, 10.5, p.ink).w(54.));
-    } else {
         body = body.child(col().w(0.).grow(1.).gap(3.).child(bold(title, 13.5, p.ink)));
+        if let Some((status, color)) = phase {
+            body = body.child(bold(status, 11., color).key(format!("project-status-{id}")));
+        }
     }
     let mut card = control_row()
-        .w_full()
-        .h(entry.height(s) - if s.layout.dense { 4. } else { 6. })
+        .h(card_height)
         .fill(if selected { p.soft } else { Color::TRANSPARENT })
         .border(
             1.,
@@ -498,10 +539,14 @@ fn entry_view(s: &State, p: Palette, entry: &Entry, compact: bool) -> El {
             },
         )
         .radius(8.)
-        .hover(p.hover)
+        .hover(if compact && selected { p.soft } else { p.hover })
         .child(body);
+    if compact {
+        return col().w_full().h(height).center().child(card.w(card_height));
+    }
+    card = card.w_full();
     let favorite = s.layout.favorites.contains(id);
-    if !service && !compact && (selected || favorite) {
+    if !service && (selected || favorite) {
         let key = id.to_owned();
         let title = if favorite {
             s.tr(
@@ -532,7 +577,7 @@ fn entry_view(s: &State, p: Palette, entry: &Entry, compact: bool) -> El {
             .size(23., 26.),
         );
     }
-    if !service && !compact && (selected || running || v["idle_override"] == 0) {
+    if !service && (selected || running || v["idle_override"] == 0) {
         let key = id.to_owned();
         let pinned = v["idle_override"] == 0;
         if running
@@ -572,7 +617,7 @@ fn entry_view(s: &State, p: Palette, entry: &Entry, compact: bool) -> El {
             ))
             .child(el().w(3.));
     }
-    col().w_full().h(entry.height(s)).center_y().child(card)
+    col().w_full().h(height).center_y().child(card)
 }
 
 pub fn sidebar(s: &State, p: Palette, width: f32, compact: bool) -> El {
@@ -729,9 +774,10 @@ pub fn sidebar(s: &State, p: Palette, width: f32, compact: bool) -> El {
                     .virtual_fill(rune::VirtualFill::Eager),
             );
     }
+    let services = s.tr("Manage services", "서비스 관리", "サービス管理");
     let mut action = control_row()
         .key("nav-services")
-        .label(s.tr("Manage services", "서비스 관리", "サービス管理"))
+        .label(services)
         .role("button")
         .h(37.)
         .radius(7.)
@@ -744,15 +790,15 @@ pub fn sidebar(s: &State, p: Palette, width: f32, compact: bool) -> El {
         })
         .child(icon("database", 17., ink.muted));
     if compact {
-        action = action.center();
+        action = col()
+            .w_full()
+            .h(37.)
+            .center()
+            .child(action.w(37.).center().help(services));
     } else {
         action = action
             .px(8.)
-            .child(bold(
-                s.tr("Manage services", "서비스 관리", "サービス管理"),
-                13.,
-                ink.ink,
-            ))
+            .child(bold(services, 13., ink.ink))
             .child(spacer())
             .child(icon("plus", 15., ink.muted));
     }
@@ -768,6 +814,24 @@ fn action(s: &State, p: Palette, site: &Value, key: &str) -> El {
     }
     let id = string(site, "id").to_owned();
     let trusted = site["trusted"] == true;
+    if trusted && let Some(receiver) = site["route_target_id"].as_str() {
+        if site["route_unavailable"] == true {
+            return icon("branch", 16., p.orange);
+        }
+        let receiver = receiver.to_owned();
+        return tool(
+            key.to_owned(),
+            "branch",
+            s.tr(
+                "Show receiving worktree",
+                "수신 워크트리 보기",
+                "受信ワークツリーを表示",
+            ),
+            p,
+            move |s| s.select_node(&receiver),
+        )
+        .border(1., p.line);
+    }
     let running = site["running"] == true;
     let title = if running {
         s.tr("Stop", "끄기", "停止")
@@ -831,6 +895,7 @@ fn copy_line(s: &State, p: Palette, caption: &str, address: &str, open: bool) ->
         let url = address.clone();
         label(caption, 12.5, p.accent)
             .key("open-project")
+            .wrap_anywhere()
             .role("link")
             .label(address.clone())
             .focusable(true)
@@ -843,6 +908,7 @@ fn copy_line(s: &State, p: Palette, caption: &str, address: &str, open: bool) ->
             })
     } else {
         mono(caption, 12., p.ink)
+            .wrap_anywhere()
             .grow(1.)
             .min_w(0.)
             .selectable(true)
@@ -901,6 +967,176 @@ fn runtime_details(s: &State, p: Palette, site: &Value, mut panel: El) -> El {
     panel
 }
 
+fn binding_name(s: &State, docker: bool, target: &str) -> String {
+    match target {
+        "" => s
+            .tr("Project environment", ".env 기본값", ".env の既定値")
+            .into(),
+        "host" => if docker {
+            "host.docker.internal"
+        } else {
+            "127.0.0.1"
+        }
+        .into(),
+        _ => instances(s)
+            .iter()
+            .find(|service| target.strip_prefix("service:") == service["id"].as_str())
+            .map(service_name)
+            .unwrap_or_else(|| {
+                s.tr("Service unavailable", "서비스 확인 필요", "サービスを確認")
+                    .to_owned()
+            }),
+    }
+}
+
+fn service_name(service: &Value) -> String {
+    format!("{} · {}", string(service, "name"), service["port"])
+}
+
+fn connection_panel(s: &State, p: Palette, site: &Value) -> El {
+    let id = string(site, "id");
+    let docker = string(site, "runtime").starts_with("docker");
+    let editable = site["running"] != true && site["starting"] != true && site["stopping"] != true;
+    let enabled = site["local_https"] == true;
+    let count = site["connections"].as_object().map_or(0, |v| v.len()) + usize::from(enabled);
+    let mut title = s
+        .tr("Service connections", "서비스 연결", "サービス接続")
+        .to_owned();
+    if count > 0 {
+        title.push_str(&format!(" · {count}"));
+    }
+    let mut panel = col().gap(7.).child(
+        control_row()
+            .key("connections-fold")
+            .role("button")
+            .focusable(true)
+            .label(title.clone())
+            .h(30.)
+            .px(6.)
+            .radius(6.)
+            .hover(p.hover)
+            .child(bold(title, 12.5, p.ink).grow(1.))
+            .child(label(
+                if s.projects.connections_open {
+                    "▾"
+                } else {
+                    "▸"
+                },
+                13.,
+                p.muted,
+            ))
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                s.projects.connections_open = !s.projects.connections_open;
+                s.finish_action(tx);
+            }),
+    );
+    if !s.projects.connections_open {
+        return panel;
+    }
+    let mut body = col()
+        .gap(6.)
+        .padding(9.)
+        .fill(p.field)
+        .border(1., p.line)
+        .radius(8.);
+    if docker {
+        let title = s.tr("Container HTTPS", "컨테이너 HTTPS", "コンテナ HTTPS");
+        if editable {
+            let project_id = id.to_owned();
+            body = body.child(settings::switch(
+                "local-https",
+                title,
+                enabled,
+                p,
+                move |s| s.request("local-https", json!({"id":project_id,"enabled":!enabled})),
+            ));
+        } else {
+            body = body.child(settings::setting(
+                p,
+                title,
+                label(
+                    if enabled {
+                        s.tr("On", "켬", "オン")
+                    } else {
+                        s.tr("Off", "끔", "オフ")
+                    },
+                    12.,
+                    if enabled { p.green } else { p.muted },
+                ),
+            ));
+        }
+        body = body
+            .child(
+                label(
+                    s.tr(
+                        "Use the local CA and relay *.localhost requests through BranchQuay.",
+                        "컨테이너에서 로컬 인증서를 사용해 *.localhost 주소로 요청합니다.",
+                        "ローカル CA を使用して *.localhost に接続します。",
+                    ),
+                    12.,
+                    p.muted,
+                )
+                .wrap(),
+            )
+            .child(el().h(1.).fill(p.line));
+    }
+    for &(key, kinds) in branchquay::CONNECTION_TARGETS {
+        let selected = binding_name(s, docker, string(&site["connections"], key));
+        let mut row = col().gap(3.).child(mono(key, 11.5, p.muted));
+        if editable {
+            let mut targets = vec![
+                ("original".to_owned(), binding_name(s, docker, ""), None),
+                (
+                    "host".to_owned(),
+                    binding_name(s, docker, "host"),
+                    Some("host".to_owned()),
+                ),
+            ];
+            for service in instances(s)
+                .iter()
+                .filter(|v| kinds.contains(&string(v, "kind")))
+            {
+                let target = format!("service:{}", string(service, "id"));
+                targets.push((target.clone(), service_name(service), Some(target)));
+            }
+            let choices: Vec<settings::controls::OptionAction> = targets
+                .into_iter()
+                .map(|(menu_id, caption, target)| {
+                    let project_id = id.to_owned();
+                    let action: Box<dyn Fn(&mut State)> = Box::new(move |s| {
+                        s.request(
+                            "connection",
+                            json!({"id":project_id,"key":key,"target":target}),
+                        )
+                    });
+                    (menu_id, caption, action)
+                })
+                .collect();
+            row = row.child(
+                settings::controls::select(s, p, key, &selected, choices)
+                    .w_full()
+                    .fill(p.card),
+            );
+        } else {
+            row = row.child(label(selected, 12.5, p.ink).wrap_anywhere());
+        }
+        body = body.child(row);
+    }
+    let note = if editable {
+        s.tr("Applies at launch. Changing a connection requires a new trust review. The .env file is unchanged.",
+            "실행할 때만 적용하며 .env는 유지합니다. 연결을 바꾸면 다시 실행하기 전에 검토가 필요합니다.",
+            "起動時に適用し、.env は変更しません。変更後は再度信頼の確認が必要です。")
+    } else {
+        s.tr(
+            "Stop the site to edit connections.",
+            "사이트를 중지하면 연결을 변경할 수 있습니다.",
+            "接続を変更するにはサイトを停止します。",
+        )
+    };
+    panel = panel.child(body.child(label(note, 12., p.muted).wrap()));
+    panel
+}
+
 fn site_panel(s: &State, p: Palette, site: &Value) -> El {
     let name = display_name(site);
     let id = string(site, "id");
@@ -915,7 +1151,15 @@ fn site_panel(s: &State, p: Palette, site: &Value) -> El {
             environment::open(s, &key)
         }));
     }
-    let status = if is_trusted {
+    let phase = startup_status(s, p, site);
+    let status = if let Some((text, _)) = phase {
+        text.into()
+    } else if site["route_unavailable"] == true {
+        s.tr("Receiver unavailable", "수신 대상 없음", "受信先なし")
+            .into()
+    } else if site["route_target_id"].is_string() && is_trusted {
+        s.tr("Forwarding", "다른 워크트리로 전달", "転送中").into()
+    } else if is_trusted {
         short_status(s, site)
     } else {
         s.tr(
@@ -925,7 +1169,12 @@ fn site_panel(s: &State, p: Palette, site: &Value) -> El {
         )
         .into()
     };
-    actions = actions.child(label(status, 12., p.muted).grow(1.).min_w(0.));
+    let status_label = if let Some((_, color)) = phase {
+        bold(status, 12., color)
+    } else {
+        label(status, 12., p.muted)
+    };
+    actions = actions.child(status_label.key("project-status").grow(1.).min_w(0.));
     let sub = [string(site, "branch"), string(site, "framework")]
         .into_iter()
         .filter(|v| !v.is_empty())
@@ -936,9 +1185,27 @@ fn site_panel(s: &State, p: Palette, site: &Value) -> El {
         .child(panel_title(s, p, name))
         .child(label(sub, 12., p.muted))
         .child(actions);
+    if let Some(routes) = routes::panel(s, p, site) {
+        info = info.child(routes);
+    }
     info = runtime_details(s, p, site, info);
-    if let Some(error) = site["startup_error"].as_str().filter(|e| !e.is_empty()) {
-        info = info.child(label(error, 12., p.red).key("startup-error").wrap());
+    if site["worker_of"].is_null()
+        && matches!(
+            string(site, "runtime"),
+            "process" | "docker" | "docker-php" | "docker-php-mix"
+        )
+    {
+        info = info.child(connection_panel(s, p, site));
+    }
+    if let Some(error) = site["startup_error"]
+        .as_str()
+        .filter(|e| !e.is_empty() && s.warning.as_deref() != Some(*e))
+    {
+        info = info.child(
+            label(error, 12., p.red)
+                .key("startup-error")
+                .wrap_anywhere(),
+        );
     }
     if site["running"] != true
         && site["starting"] != true
@@ -1057,18 +1324,14 @@ fn site_panel(s: &State, p: Palette, site: &Value) -> El {
             )),
     );
     if let Some(url) = site["url"].as_str().filter(|url| !url.is_empty()) {
-        let mut domain = string(site, "domain");
-        if domain.is_empty() {
-            domain = url;
-        }
         info = info.child(el().h(1.).fill(p.line));
         if let Some(docs) = site["open_url"].as_str() {
             let caption = format!("Swagger UI  ·  {}", string(site, "open_path"));
             info = info
                 .child(copy_line(s, p, &caption, docs, true).key("open-api-docs"))
-                .child(copy_line(s, p, domain, url, false).key("api-origin"));
+                .child(copy_line(s, p, url, url, false).key("api-origin"));
         } else {
-            info = info.child(copy_line(s, p, domain, url, true));
+            info = info.child(copy_line(s, p, url, url, true));
         }
     }
     info = info.child(
@@ -1121,7 +1384,8 @@ fn site_panel(s: &State, p: Palette, site: &Value) -> El {
             let target = id.to_owned();
             let title = display_name(dependency);
             let status = if dependency["trusted"] == true {
-                short_status(s, dependency)
+                startup_status(s, p, dependency)
+                    .map_or_else(|| short_status(s, dependency), |(status, _)| status.into())
             } else {
                 s.tr("Review", "검토 필요", "要確認").into()
             };
@@ -1244,6 +1508,27 @@ pub fn inspector(s: &State, p: Palette, w: f32) -> El {
         site_panel(s, p, site)
     } else if let Some(instance) = current {
         service_panel(s, p, instance)
+    } else if let Some(host) = node.strip_prefix("unrouted:") {
+        col()
+            .gap(9.)
+            .child(panel_title(
+                s,
+                p,
+                s.tr("Unregistered site", "미등록 사이트", "未登録のサイト"),
+            ))
+            .child(copy_line(s, p, host, host, false).key("unregistered-host"))
+            .child(
+                label(
+                    s.tr(
+                        "No site matched this address when the request arrived.",
+                        "요청 당시 이 주소에 연결된 사이트가 없었습니다.",
+                        "リクエスト時にこのアドレスに対応するサイトがありませんでした。",
+                    ),
+                    12.,
+                    p.muted,
+                )
+                .wrap(),
+            )
     } else {
         let title = match node {
             "Browser" => s.tr("Browser", "브라우저", "ブラウザ"),
@@ -1302,6 +1587,36 @@ pub fn review(s: &State, p: Palette) -> El {
                 .selectable(true),
             );
         details = runtime_details(s, p, site, details);
+        if let Some(bindings) = site["connections"].as_object() {
+            for (key, target) in bindings {
+                details = details.child(
+                    label(
+                        format!(
+                            "{key} → {}",
+                            binding_name(
+                                s,
+                                string(site, "runtime").starts_with("docker"),
+                                target.as_str().unwrap_or("")
+                            )
+                        ),
+                        12.,
+                        p.ink,
+                    )
+                    .wrap(),
+                );
+            }
+        }
+        if site["local_https"] == true {
+            details = details.child(label(
+                s.tr(
+                    "Use the local CA and relay HTTPS to trusted sites through nginx:stable-alpine",
+                    "로컬 인증서를 사용하고 nginx:stable-alpine을 통해 신뢰한 사이트에 HTTPS 요청 전달",
+                    "ローカル CA と nginx:stable-alpine を使用して信頼済みサイトに HTTPS 接続",
+                ),
+                12.,
+                p.ink,
+            ).wrap());
+        }
         if site["asset_build"].is_string() {
             details=details.child(label(s.tr(
                 "Missing Mix files will be built in Docker. The build installs locked dependencies and runs the frontend script with read-only source files.",
@@ -1474,28 +1789,9 @@ pub fn edit_folder(s: &mut State, path: String) {
     s.next_focus = Some("root-path");
 }
 
-pub(crate) fn settings(s: &State, p: Palette, width: f32) -> El {
+pub(crate) fn settings(s: &State, p: Palette) -> El {
     let header = control_row()
-        .child(
-            bold(
-                s.tr("Project folders", "프로젝트 폴더", "プロジェクトフォルダ"),
-                16.,
-                p.ink,
-            )
-            .grow(1.)
-            .min_w(0.),
-        )
-        .child(primary(
-            "browse",
-            s.tr("Choose folder…", "Finder에서 폴더 선택…", "フォルダを選択…"),
-            p,
-            State::pick_folder,
-        ));
-    let mut body = col()
-        .w(width.min(680.))
-        .gap(12.)
-        .pt(8.)
-        .child(header)
+        .gap(10.)
         .child(
             label(
                 s.tr(
@@ -1503,11 +1799,20 @@ pub(crate) fn settings(s: &State, p: Palette, width: f32) -> El {
                     "폴더를 선택하면 등록하기 전에 앱과 Git 작업 트리를 확인할 수 있습니다.",
                     "登録前に検出されたアプリと Git ワークツリーを確認できます。",
                 ),
-                12.,
+                13.,
                 p.muted,
             )
+            .grow(1.)
+            .min_w(0.)
             .wrap(),
-        );
+        )
+        .child(primary(
+            "browse",
+            s.tr("Choose folder…", "Finder에서 폴더 선택…", "フォルダを選択…"),
+            p,
+            State::pick_folder,
+        ));
+    let mut body = col().gap(14.).child(header);
     if s.projects.manual_folder {
         body = body.child(manual_folder(s, p));
     } else {
@@ -1518,11 +1823,21 @@ pub(crate) fn settings(s: &State, p: Palette, width: f32) -> El {
             |s| edit_folder(s, String::new()),
         )));
     }
-    if s.snapshot["roots"].as_array().is_none_or(Vec::is_empty) {
+    let Some(roots) = s.snapshot["roots"]
+        .as_array()
+        .filter(|roots| !roots.is_empty())
+    else {
         return body;
-    }
-    let mut folders = group(p);
-    for root in s.snapshot["roots"].as_array().into_iter().flatten() {
+    };
+    let mut folders = settings::panel(p);
+    for (index, root) in roots.iter().enumerate() {
+        if index > 0 {
+            folders = folders.child(
+                el().key(format!("folder-divider-{index}"))
+                    .h(1.)
+                    .fill(p.line),
+            );
+        }
         let folder = string(root, "path").to_owned();
         let depth = root["depth"].as_u64().unwrap_or(2);
         let mut line = control_row()
@@ -1536,36 +1851,40 @@ pub(crate) fn settings(s: &State, p: Palette, width: f32) -> El {
                     .gap(3.)
                     .child(
                         label(&folder, 13., p.ink)
+                            .truncate_middle()
                             .help(folder.clone())
                             .selectable(true),
                     )
-                    .child(label(
-                        if depth == 0 {
-                            s.tr(
-                                "Selected folder only",
-                                "선택한 폴더만",
-                                "選択したフォルダのみ",
-                            )
-                            .to_owned()
-                        } else {
-                            match s.lang {
-                                crate::Language::English if depth == 1 => {
-                                    "Include direct subfolders".into()
+                    .child(
+                        label(
+                            if depth == 0 {
+                                s.tr(
+                                    "Selected folder only",
+                                    "선택한 폴더만",
+                                    "選択したフォルダのみ",
+                                )
+                                .to_owned()
+                            } else {
+                                match s.lang {
+                                    crate::Language::English if depth == 1 => {
+                                        "Include direct subfolders".into()
+                                    }
+                                    crate::Language::English => {
+                                        format!("Include up to {depth} levels of subfolders")
+                                    }
+                                    crate::Language::Korean => {
+                                        format!("하위 폴더 {depth}단계까지 검색")
+                                    }
+                                    crate::Language::Japanese => {
+                                        format!("サブフォルダを {depth} 階層まで検索")
+                                    }
                                 }
-                                crate::Language::English => {
-                                    format!("Include up to {depth} levels of subfolders")
-                                }
-                                crate::Language::Korean => {
-                                    format!("하위 폴더 {depth}단계까지 검색")
-                                }
-                                crate::Language::Japanese => {
-                                    format!("サブフォルダを {depth} 階層まで検索")
-                                }
-                            }
-                        },
-                        11.5,
-                        p.muted,
-                    )),
+                            },
+                            11.5,
+                            p.muted,
+                        )
+                        .wrap(),
+                    ),
             );
         if s.projects.removing.as_ref() == Some(&folder) {
             line = line
@@ -1584,15 +1903,18 @@ pub(crate) fn settings(s: &State, p: Palette, width: f32) -> El {
                         s.request("remove", json!({"path":folder}));
                     },
                 ));
-            folders = folders.child(line).child(label(
-                s.tr(
-                    "Projects here will stop. Files are kept.",
-                    "이 폴더의 프로젝트는 중지되고 파일은 유지됩니다.",
-                    "ここにあるプロジェクトは停止します。ファイルは残ります。",
-                ),
-                12.,
-                p.orange,
-            ));
+            folders = folders.child(line).child(
+                label(
+                    s.tr(
+                        "Projects here will stop. Files are kept.",
+                        "이 폴더의 프로젝트는 중지되고 파일은 유지됩니다.",
+                        "ここにあるプロジェクトは停止します。ファイルは残ります。",
+                    ),
+                    12.,
+                    p.orange,
+                )
+                .wrap(),
+            );
         } else {
             let edit = folder.clone();
             line = line
@@ -1610,7 +1932,6 @@ pub(crate) fn settings(s: &State, p: Palette, width: f32) -> El {
                 ));
             folders = folders.child(line);
         }
-        folders = folders.child(el().h(1.).fill(p.line));
     }
     body.child(folders)
 }
@@ -1632,7 +1953,7 @@ fn manual_folder(s: &State, p: Palette) -> El {
     let update = s.snapshot["roots"]
         .as_array()
         .is_some_and(|v| v.iter().any(|root| root["path"] == s.projects.path.text));
-    let folders = group(p)
+    let folders = settings::panel(p)
         .child(
             field(
                 "root-path",
@@ -1643,16 +1964,11 @@ fn manual_folder(s: &State, p: Palette) -> El {
             )
             .w_full(),
         )
-        .child(
-            control_row()
-                .gap(12.)
-                .child(label(
-                    s.tr("Scan depth", "검색 깊이", "検索の深さ"),
-                    13.,
-                    p.ink,
-                ))
-                .child(levels),
-        )
+        .child(settings::setting(
+            p,
+            s.tr("Scan depth", "검색 깊이", "検索の深さ"),
+            levels,
+        ))
         .child(
             control_row()
                 .gap(8.)
@@ -1745,6 +2061,31 @@ mod tests {
         assert!(!keys(&state).contains(&"project-a".into()));
         reveal(&mut state, "a");
         assert!(keys(&state).contains(&"project-a".into()));
+    }
+
+    #[test]
+    fn active_filter_includes_starting_and_stopping_projects() {
+        let mut state = State {
+            snapshot: json!({"projects":[
+                {"id":"start","name":"api","starting":true},
+                {"id":"stop","name":"web","stopping":true},
+                {"id":"failed","name":"failed","startup_error":"failed"}]}),
+            ..Default::default()
+        };
+        state.projects.filter = Filter::Running;
+        let keys: Vec<_> = entries(&state, false)
+            .iter()
+            .map(|entry| entry.key(&state))
+            .collect();
+        assert!(keys.contains(&"project-start".to_owned()));
+        assert!(keys.contains(&"project-stop".to_owned()));
+        assert!(!keys.contains(&"project-failed".to_owned()));
+        assert_eq!(
+            startup_status(&state, Palette::new(false), &state.snapshot["projects"][2])
+                .unwrap()
+                .0,
+            state.tr("Failed", "시작 실패", "起動失敗")
+        );
     }
 
     #[test]

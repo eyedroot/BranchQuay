@@ -7,6 +7,8 @@
   --text: #202125;
   --muted: #696c74;
   --accent: #006be6;
+  --pending: light-dark(#a65400, #ffbf6a);
+  --failed: light-dark(#bd2929, #ff7771);
   --hover: #00000009;
   --active: #007aff1e;
   --green: #239550;
@@ -600,4 +602,35 @@ form input {
   .project > i {
     display: none;
   }
+}
+
+.worktree-route {
+  display: grid;
+  gap: 8px;
+  margin: 16px 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 8px;
+}
+.worktree-route > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.worktree-route p {
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+.worktree-route select {
+  flex: 1;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+.badge.pending:before {
+  background: var(--pending);
+}
+.badge.failed:before {
+  background: var(--failed);
 }

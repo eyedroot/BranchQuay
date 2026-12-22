@@ -17,7 +17,7 @@ from pathlib import Path
 
 from desktop import PORT as DEFAULT_PORT
 from desktop import api as engine_api
-from desktop import check_ports, start_managed_process, wait_until
+from desktop import check_ports, site_address, start_managed_process, wait_until
 
 PORT = int(os.getenv("BRANCHQUAY_PREVIEW_PORT", DEFAULT_PORT))
 api = partial(engine_api, port=PORT)
@@ -112,6 +112,14 @@ def exercise(app, home, folder):
     assert (home / "ca.pem").exists()
     app.expect("flow-graph", 3)
     app.expect("requests")
+    app.expect("flow-grid")
+    for enabled in (False, True):
+        app.tap("nav-settings")
+        app.tap("settings-flow")
+        app.tap("graph-grid-toggle")
+        app.tap("close-settings")
+        wait_until(lambda: app.has("flow-grid") == enabled, 5)
+        assert json.loads((home / "desktop.json").read_text())["graph_grid"] == enabled
     app.tap("nav-settings")
     app.tap("settings-folders")
     app.tap("manual-folder")
@@ -145,8 +153,9 @@ def exercise(app, home, folder):
     wait_until(lambda: api("state")["capture"], 10)
     app.call("input", event={"focus": False})
     context = ssl.create_default_context(cafile=str(home / "ca.pem"))
+    url = site_address(project, PORT)
     client = http.client.HTTPSConnection(
-        "localhost", PORT + 1, timeout=10, context=context
+        "localhost", url.port or 443, timeout=10, context=context
     )
     try:
         client.request(
@@ -156,7 +165,7 @@ def exercise(app, home, folder):
             {
                 "Content-Type": "application/json",
                 "Cookie": "shop=bq-example-shop",
-                "Host": f"{project['domain']}:{PORT + 1}",
+                "Host": url.netloc,
             },
         )
         response = client.getresponse()

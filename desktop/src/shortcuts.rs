@@ -1,5 +1,5 @@
 use crate::{Page, State, design::*, layout::Layout, settings};
-use rune::{El, Key, KeyEvent, ScrollSpec, col, spacer};
+use rune::{El, Key, KeyEvent, col};
 
 // macOS may deliver a command letter in the current input source (e.g. ㅏ for K).
 pub fn physical_command(
@@ -107,8 +107,8 @@ pub fn handle(s: &mut State, ev: &KeyEvent) -> bool {
     true
 }
 
-pub fn view(s: &State, p: Palette, _w: f32) -> El {
-    let mut card = group(p);
+pub fn view(s: &State, p: Palette) -> El {
+    let mut card = settings::panel(p);
     for (i, title) in [
         s.tr("Quick search", "빠른 검색", "クイック検索"),
         s.tr("Settings", "설정", "設定"),
@@ -132,10 +132,9 @@ pub fn view(s: &State, p: Palette, _w: f32) -> El {
         }
         card = card.child(
             control_row()
-                .h(36.)
+                .min_h(32.)
                 .gap(6.)
-                .child(label(title, 13., p.ink))
-                .child(spacer())
+                .child(label(title, 13., p.ink).grow(1.).min_w(0.).wrap())
                 .child(button(format!("bind-{i}"), value, p, move |s| {
                     s.rebinding = Some(i)
                 }))
@@ -158,7 +157,7 @@ pub fn view(s: &State, p: Palette, _w: f32) -> El {
                 )),
         );
     }
-    let mut fixed = group(p);
+    let mut fixed = settings::panel(p);
     for (index, (keys, title)) in [
         ("⌘+ / ⌘− / ⌘0", s.tr("Text size", "글자 크기", "文字サイズ")),
         (
@@ -202,23 +201,15 @@ pub fn view(s: &State, p: Palette, _w: f32) -> El {
         }
         fixed = fixed.child(
             control_row()
-                .h(35.)
+                .min_h(32.)
                 .gap(8.)
-                .child(label(title, 13., p.ink).grow(1.).min_w(0.))
+                .child(label(title, 13., p.ink).grow(1.).min_w(0.).wrap())
                 .child(mono(keys, 12., p.muted)),
         );
     }
     col()
         .w_full()
         .gap(14.)
-        .scroll(ScrollSpec::default())
-        .grow(1.)
-        .min_h(0.)
-        .child(bold(
-            s.tr("Keyboard shortcuts", "단축키", "ショートカット"),
-            18.,
-            p.ink,
-        ))
         .child(
             label(
                 s.tr(
@@ -250,7 +241,7 @@ pub fn view(s: &State, p: Palette, _w: f32) -> El {
             )
             .wrap(),
         )
-        .child(button(
+        .child(settings::trailing(button(
             "reset-shortcuts",
             s.tr("Restore defaults", "기본 단축키로 복원", "デフォルトに戻す"),
             p,
@@ -259,7 +250,7 @@ pub fn view(s: &State, p: Palette, _w: f32) -> El {
                 s.rebinding = None;
                 s.save_layout();
             },
-        ))
+        )))
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from rune_live import PORT, Desktop, Upstream, api
 
-from desktop import check_ports, wait_until
+from desktop import check_ports, site_address, wait_until
 
 
 def rss_mib(pid):
@@ -38,12 +38,13 @@ def exercise(app, home, folder, seconds, rate, rows, motion):
     api("capture", {"enabled": True})
     app.expect("node-" + site["id"])
     context = ssl.create_default_context(cafile=str(home / "ca.pem"))
+    url = site_address(site, PORT)
     client = http.client.HTTPSConnection(
-        "localhost", PORT + 1, context=context, timeout=5
+        "localhost", url.port or 443, context=context, timeout=5
     )
     headers = {
         "Content-Type": "application/json",
-        "Host": f"{site['domain']}:{PORT + 1}",
+        "Host": url.netloc,
     }
     timings, memory, tree_times, markers = [], [], [], []
     cpu_start = cpu_seconds(app.process.pid)

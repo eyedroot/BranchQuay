@@ -1,14 +1,24 @@
 use crate::{Page, State, design::*};
-use rune::{El, Key, KeyEvent, TextEdit, Tx, col, spacer, text, text_input};
+use rune::{El, Key, KeyEvent, ScrollSpec, Span, TextEdit, Tx, col, spacer, text_input};
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     fs::File,
     io::{Read, Write},
     os::fd::OwnedFd,
     path::{Component, Path},
+    rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
 };
+
+mod syntax;
+
+struct HighlightCache {
+    revision: u64,
+    colors: [rune::Color; 4],
+    spans: Rc<[Span]>,
+}
 
 const LIMIT: usize = 1024 * 1024;
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -19,6 +29,7 @@ pub(crate) struct Environment {
     file: String,
     original: Option<String>,
     content: TextEdit,
+    highlights: RefCell<Option<HighlightCache>>,
     search: TextEdit,
     shown: bool,
     confirm: bool,
@@ -26,6 +37,9 @@ pub(crate) struct Environment {
     pending_file: Option<String>,
 }
 impl Environment {
+    pub fn visible(&self, s: &State) -> bool {
+        self.shown && s.active() && !self.file.is_empty()
+    }
     pub fn defer_exit(&mut self) -> bool {
         if !self.dirty() {
             return false;
@@ -35,16 +49,41 @@ impl Environment {
         self.exit_pending = true;
         true
     }
-    pub fn receive(&mut self, op: &str, value: Value) {
-        if op == "env/read" || op == "env/save" {
+    pub fn receive(&mut self, op: &str, mut value: Value) {
+        if matches!(op, "env/open" | "env/read" | "env/save") {
             self.file = value["file"].as_str().unwrap_or_default().to_owned();
-            self.original = value["content"].as_str().map(str::to_owned);
-            self.content = TextEdit::new(self.original.as_deref().unwrap_or(""));
-            self.conceal();
+            self.original = match value["content"].take() {
+                Value::String(text) => Some(text),
+                _ => None,
+            };
+            if op != "env/save" {
+                self.content = TextEdit::new(self.original.as_deref().unwrap_or(""));
+                self.content.set_caret(0);
+                self.search = TextEdit::default();
+                self.highlights.get_mut().take();
+            }
             self.confirm = false;
             self.exit_pending = false;
             self.pending_file = None;
         }
+    }
+    fn colors(&self, p: Palette) -> Rc<[Span]> {
+        let revision = self.content.content_revision();
+        let colors = [p.accent, p.green, p.orange, p.muted];
+        let mut cache = self.highlights.borrow_mut();
+        if let Some(entry) = cache.as_ref()
+            && entry.revision == revision
+            && entry.colors == colors
+        {
+            return entry.spans.clone();
+        }
+        let spans = Rc::from(syntax::spans(&self.content.text, p));
+        *cache = Some(HighlightCache {
+            revision,
+            colors,
+            spans: Rc::clone(&spans),
+        });
+        spans
     }
     pub fn conceal(&mut self) {
         self.shown = false;
@@ -52,7 +91,7 @@ impl Environment {
     }
     fn find(&mut self, previous: bool) -> bool {
         let needle = self.search.text.as_str();
-        if !self.shown || needle.is_empty() || self.file == ".env.example" {
+        if !self.shown || needle.is_empty() {
             return false;
         }
         let (start, end) = self.content.range();
@@ -112,7 +151,8 @@ pub(crate) fn open(s: &mut State, id: &str) {
     s.navigate(Page::Environment);
     s.env = Environment::default();
     s.env.id = id.into();
-    s.request("env/read", json!({"id":id,"file":".env.local"}));
+    s.env.shown = s.active();
+    s.request("env/open", json!({"id":id,"file":".env"}));
 }
 pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
@@ -150,7 +190,7 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 pub(crate) fn view(s: &State, p: Palette, width: f32, height: f32) -> El {
     let e = &s.env;
     let mut files = control_row().gap(6.);
-    for file in [".env.local", ".env", ".env.example"] {
+    for file in [".env", ".env.local", ".env.example"] {
         files = files.child(choice(
             format!("env-{file}"),
             file,
@@ -194,8 +234,47 @@ pub(crate) fn view(s: &State, p: Palette, width: f32, height: f32) -> El {
                 .help(location)
                 .selectable(true),
         )
-        .child(files.key("env-files"))
-        .child(
+        .child(files.key("env-files").child(spacer()).child(button(
+            "env-show",
+            if e.shown {
+                s.tr("Hide", "숨기기", "隠す")
+            } else {
+                s.tr("Show", "보기", "表示")
+            },
+            p,
+            |s| {
+                if s.active() && !s.busy && !s.env.file.is_empty() {
+                    if s.env.shown {
+                        s.env.conceal();
+                    } else {
+                        s.env.shown = true;
+                        s.next_focus = Some("env-content");
+                    }
+                }
+            },
+        )));
+    if e.file.is_empty() {
+        return body.child(label(
+            if s.busy {
+                s.tr("Loading…", "불러오는 중…", "読み込み中…")
+            } else {
+                s.tr(
+                    "Choose a file to open.",
+                    "열 파일을 선택하세요.",
+                    "ファイルを選択してください。",
+                )
+            },
+            13.,
+            p.muted,
+        ));
+    }
+    if e.visible(s) {
+        let count = if e.search.text.is_empty() {
+            0
+        } else {
+            e.content.text.matches(&e.search.text).count()
+        };
+        body = body.child(
             control_row()
                 .gap(8.)
                 .child(
@@ -206,7 +285,8 @@ pub(crate) fn view(s: &State, p: Palette, width: f32, height: f32) -> El {
                         p,
                         search,
                     )
-                    .w(320.),
+                    .grow(1.)
+                    .min_w(0.),
                 )
                 .child(tool(
                     "env-previous",
@@ -230,32 +310,49 @@ pub(crate) fn view(s: &State, p: Palette, width: f32, height: f32) -> El {
                         }
                     },
                 ))
-                .child(spacer())
-                .child(button(
-                    "env-show",
-                    if e.shown {
-                        s.tr("Hide", "숨기기", "隠す")
-                    } else {
-                        s.tr("Show", "보기", "表示")
-                    },
-                    p,
-                    |s| {
-                        if s.active() && !s.busy && !s.env.file.is_empty() {
-                            if s.env.shown {
-                                s.env.conceal();
-                            } else {
-                                s.env.shown = true;
-                            }
-                        }
-                    },
-                )),
+                .child(
+                    label(
+                        format!("{}  {count}", s.tr("Matches", "일치 항목", "一致")),
+                        12.,
+                        p.muted,
+                    )
+                    .key("env-matches"),
+                ),
         );
-    if e.shown && s.active() {
-        let count = if e.search.text.is_empty() {
-            0
-        } else {
-            e.content.text.matches(&e.search.text).count()
-        };
+        let field = text_input(
+            &e.content,
+            code_style(s.layout.font_size as f32).lh(s.layout.font_size as f32 * 1.55),
+        )
+        .key("env-content")
+        .label(format!(
+            "{} {}",
+            s.tr("Environment file", "환경 변수 파일", "環境変数ファイル"),
+            e.file
+        ))
+        .return_inserts_newline(true)
+        .reveal_caret_on_focus(true)
+        .read_only(e.file == ".env.example" || s.busy || e.confirm)
+        .w_full()
+        .min_w(0.)
+        .min_h((height - 244.).max(80.))
+        .padding(12.)
+        .wrap_anywhere()
+        .color(p.ink)
+        .spans_shared(e.colors(p))
+        .on_edit(content);
+        body = body.child(
+            col()
+                .key("env-scroll")
+                .w_full()
+                .grow(1.)
+                .min_h(0.)
+                .scroll(ScrollSpec::default())
+                .fill(p.bg)
+                .border(1., p.line)
+                .radius(8.)
+                .clip_soft(8.)
+                .child(field),
+        );
         let status = if e.file == ".env.example" {
             s.tr("Read-only template", "읽기 전용 예제", "読み取り専用の例")
         } else if e.original.is_none() {
@@ -265,40 +362,35 @@ pub(crate) fn view(s: &State, p: Palette, width: f32, height: f32) -> El {
         } else {
             s.tr("Saved", "저장됨", "保存済み")
         };
-        body = body.child(
-            control_row()
+        if !e.confirm {
+            let mut footer = control_row()
                 .key("env-status")
-                .child(label(status, 12., p.muted))
-                .child(spacer())
+                .h(CONTROL_HEIGHT)
+                .gap(10.)
                 .child(label(
-                    format!("{}  {count}", s.tr("Matches", "일치 항목", "一致")),
+                    status,
                     12.,
-                    p.muted,
-                )),
-        );
-        if e.file == ".env.example" {
-            body = body.child(
-                col()
-                    .grow(1.)
-                    .min_h(0.)
-                    .scroll(rune::ScrollSpec::default())
-                    .child(
-                        text(e.content.text.clone())
-                            .font(code_style(s.layout.font_size as f32))
-                            .color(p.ink),
-                    ),
-            );
-        } else {
-            body = body.child(
-                text_input(&e.content, code_style(s.layout.font_size as f32))
-                    .key("env-content")
-                    .return_inserts_newline(true)
-                    .label("Environment file")
-                    .color(p.ink)
-                    .grow(1.)
-                    .min_h(0.)
-                    .on_edit(content),
-            );
+                    if e.dirty() { p.orange } else { p.muted },
+                ))
+                .child(spacer());
+            if e.file != ".env.example" {
+                let enabled = e.dirty() && !s.busy;
+                let title = s.tr("Save  ⌘S", "저장  ⌘S", "保存  ⌘S");
+                footer = footer.child(if enabled {
+                    control_row()
+                        .key("env-save-row")
+                        .child(primary("env-save", title, p, save))
+                } else {
+                    button(
+                        "env-save-disabled",
+                        title,
+                        Palette { ink: p.muted, ..p },
+                        save,
+                    )
+                    .disabled(true)
+                });
+            }
+            body = body.child(footer);
         }
     } else {
         body = body.child(col().key("env-hidden").grow(1.).child(label(
@@ -350,13 +442,6 @@ pub(crate) fn view(s: &State, p: Palette, width: f32, height: f32) -> El {
                         }
                     },
                 )),
-        );
-    } else if e.shown && e.file != ".env.example" && e.dirty() && !s.busy {
-        body = body.child(
-            control_row()
-                .key("env-save-row")
-                .child(spacer())
-                .child(primary("env-save", s.tr("Save", "저장", "保存"), p, save)),
         );
     }
     body
@@ -479,6 +564,10 @@ pub(crate) fn operation(
     let path = project["path"].as_str().ok_or("Missing project path")?;
     let dir = directory(Path::new(path))?;
     match op {
+        "env/open" => match read(&dir, ".env")? {
+            Some(content) => Ok(json!({"file":".env","content":content})),
+            None => Ok(json!({"file":".env.local","content":read(&dir,".env.local")?})),
+        },
         "env/read" => Ok(json!({"file":file,"content":read(&dir, file)?})),
         "env/save" if file != ".env.example" => {
             let original = match &input["original"] {

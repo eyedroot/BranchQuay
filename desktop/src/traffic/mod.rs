@@ -61,7 +61,7 @@ impl Filter {
                         .as_u64()
                         .is_some_and(|ms| ms >= query::SLOW_MS)
             }
-            Self::Errors => !tcp(event) && status >= 400,
+            Self::Errors => tls(event) || (!tcp(event) && status >= 400),
             Self::Pending => !tcp(event) && event["complete"] != true,
             Self::Code(n) => status / 100 == n,
         }
@@ -356,7 +356,7 @@ impl Traffic {
         if self.detail.as_ref() == Some(&detail) {
             return refresh;
         }
-        if tcp(&detail) {
+        if tcp(&detail) || tls(&detail) {
             self.tab = inspector::Tab::Overview;
         }
         if self
@@ -413,7 +413,7 @@ impl Traffic {
                 && let Some(detail) = self.displayed.detail(id).or_else(|| {
                     items(previous, "events")
                         .iter()
-                        .find(|e| tcp(e) && e["id"] == id)
+                        .find(|e| (tcp(e) || tls(e)) && e["id"] == id)
                         .cloned()
                 })
             {
@@ -529,6 +529,9 @@ fn items<'a>(v: &'a Value, k: &str) -> &'a [Value] {
     v[k].as_array().map_or(&[], Vec::as_slice)
 }
 fn name<'a>(snapshot: &'a Value, id: &'a str) -> &'a str {
+    if let Some(host) = id.strip_prefix("unrouted:") {
+        return host;
+    }
     items(snapshot, "projects")
         .iter()
         .chain(items(snapshot, "containers"))
@@ -536,6 +539,32 @@ fn name<'a>(snapshot: &'a Value, id: &'a str) -> &'a str {
         .map(crate::projects::display_name)
         .filter(|title| !title.is_empty())
         .unwrap_or(id)
+}
+fn failure_stage(s: &State, event: &Value) -> Option<&'static str> {
+    match event["proxy_error"].as_str()? {
+        "unknown_site" => Some(s.tr("Unregistered site", "미등록 사이트", "未登録のサイト")),
+        "start_failed" => Some(s.tr(
+            "Site could not start",
+            "사이트 시작 실패",
+            "サイトの起動に失敗",
+        )),
+        "upstream_unreachable" => Some(s.tr(
+            "Upstream connection failed",
+            "서버 연결 실패",
+            "サーバー接続に失敗",
+        )),
+        "tls_name_mismatch" => Some(s.tr(
+            "TLS destination mismatch",
+            "TLS 연결 주소와 요청 호스트 불일치",
+            "TLS 接続先とリクエスト先の不一致",
+        )),
+        "tls_handshake" => Some(s.tr("TLS handshake failed", "TLS 연결 실패", "TLS 接続失敗")),
+        _ => None,
+    }
+}
+
+fn tls(e: &Value) -> bool {
+    e["kind"] == "tls"
 }
 fn tcp(e: &Value) -> bool {
     e["kind"] == "tcp"
@@ -638,7 +667,9 @@ fn filters(s: &State, p: Palette, w: f32, advanced: bool) -> El {
     let tight = w < 515.;
     let labels = [
         s.tr("All", "전체", "すべて"),
-        if tight {
+        if items(&s.snapshot, "events").iter().any(tls) {
+            "HTTP · TLS"
+        } else if tight {
             "HTTP"
         } else {
             s.tr("HTTP requests", "HTTP 요청", "HTTP リクエスト")
@@ -911,9 +942,9 @@ fn group_title(s: &State, p: Palette, w: f32) -> El {
                     "traffic-search",
                     &t.search,
                     s.tr(
-                        "Search · status:5xx  method:POST",
-                        "요청 검색 · status:5xx  method:POST",
-                        "検索 · status:5xx  method:POST",
+                        "Search · host:api  status:5xx",
+                        "요청 검색 · host:api  status:5xx",
+                        "検索 · host:api  status:5xx",
                     ),
                     p,
                     |s| &mut s.traffic.search,
@@ -937,10 +968,16 @@ fn party(s: &State, e: &Value, source: bool, p: Palette, w: f32) -> El {
     let id = string(e, key);
     let display = if matches!(id, "Browser" | "Client") {
         caption(s, id)
+    } else if id.starts_with("unrouted:") {
+        s.tr("Unregistered", "미등록 사이트", "未登録のサイト")
+            .into()
     } else {
         endpoint(e, source, &s.snapshot).into()
     };
+    let host = string(e, "request_host");
+    let destination = !source && !host.is_empty();
     let info = match id {
+        _ if destination => host,
         "Browser" => "HTTP",
         "Client" => s.tr("Local", "로컬", "ローカル"),
         _ if tcp(e) => string(
@@ -965,7 +1002,18 @@ fn party(s: &State, e: &Value, source: bool, p: Palette, w: f32) -> El {
         .w(w)
         .gap(if s.layout.dense { 0. } else { 2. })
         .child(bold(&display, 12., p.ink));
-    if !sub.is_empty() && sub != display && sub.len() < 48 {
+    if destination {
+        let ink = if Filter::Errors.accepts(e) {
+            p.red
+        } else {
+            p.muted
+        };
+        block = block.child(
+            label(host, 11., ink)
+                .truncate_middle()
+                .help(host.to_owned()),
+        );
+    } else if !sub.is_empty() && sub != display && sub.len() < 48 {
         block = block.child(label(sub, 11., p.muted));
     }
     block
@@ -1055,13 +1103,8 @@ fn feed(s: &State, p: Palette, w: f32) -> El {
             p.muted,
         )));
     }
-    let line_height = match (s.layout.dense, both) {
-        (true, true) => 34.,
-        (true, false) => 28.,
-        (false, true) => 43.,
-        (false, false) => 39.,
-    } + s.layout.font_size.saturating_sub(13) as f32
-        * if both { 2.5 } else { 1.25 };
+    let line_height =
+        if s.layout.dense { 34. } else { 43. } + s.layout.font_size.saturating_sub(13) as f32 * 2.5;
     if limit > 0 {
         let has_older = limit < events.len();
         let render_row = move |s: &State, i: usize| {
@@ -1088,28 +1131,36 @@ fn feed(s: &State, p: Palette, w: f32) -> El {
             let direct = tcp(e);
             let status = e["status"].as_u64();
             let tint = match status {
+                _ if tls(e) => p.red,
                 Some(400..) => p.red,
                 Some(200..=299) => p.green,
                 Some(_) => p.orange,
                 None if direct => p.accent,
                 _ => p.muted,
             };
-            let path = if direct {
+            let path = if tls(e) {
+                s.tr("TLS handshake failed", "TLS 연결 실패", "TLS 接続失敗")
+                    .to_owned()
+            } else if direct {
                 format!("{} :{}", string(e, "protocol"), e["port"])
             } else {
                 format!("{} {}", string(e, "method"), string(e, "path"))
             };
             let selected = t.selected == Some(id);
-            let badge = if direct {
+            let badge = if tls(e) {
+                "TLS".into()
+            } else if direct {
                 "TCP".into()
             } else {
                 status.map(|n| n.to_string()).unwrap_or_else(|| "…".into())
             };
-            let info = format!(
-                "{} → {}  {path}",
-                endpoint(e, true, &s.snapshot),
-                endpoint(e, false, &s.snapshot)
-            );
+            let host = string(e, "request_host");
+            let to = endpoint(e, false, &s.snapshot);
+            let info = if !host.is_empty() && to != host {
+                format!("{} → {to} · {host}  {path}", endpoint(e, true, &s.snapshot))
+            } else {
+                format!("{} → {to}  {path}", endpoint(e, true, &s.snapshot))
+            };
             let mut line = control_row()
                 .key(format!("request-{id}"))
                 .role("button")
@@ -1164,7 +1215,7 @@ fn feed(s: &State, p: Palette, w: f32) -> El {
                 ));
             }
             if method {
-                let verb = string(e, "method");
+                let verb = if tls(e) { "—" } else { string(e, "method") };
                 let color = match verb {
                     "GET" => p.green,
                     "DELETE" => p.red,
@@ -1173,12 +1224,25 @@ fn feed(s: &State, p: Palette, w: f32) -> El {
                 };
                 line = line.child(mono(verb, 11.5, color).w(59.));
             }
-            let visible_path = if method && !direct {
+            let visible_path = if method && !direct && !tls(e) {
                 string(e, "path")
             } else {
                 &path
             };
-            line = line.child(mono(visible_path, 11.7, p.ink).w(0.).grow(1.).min_w(0.));
+            let path_text = mono(visible_path, 11.7, p.ink);
+            let cell = if !both && !host.is_empty() {
+                let ink = if Filter::Errors.accepts(e) {
+                    p.red
+                } else {
+                    p.muted
+                };
+                col()
+                    .child(path_text)
+                    .child(label(host, 11., ink).truncate_middle())
+            } else {
+                path_text
+            };
+            line = line.child(cell.w(0.).grow(1.).min_w(0.));
             if duration {
                 line = line.child(
                     label(
@@ -1426,6 +1490,18 @@ mod tests {
         assert!(Filter::Errors.accepts(&r) && Filter::Code(5).accepts(&r));
         assert!(!Filter::Pending.accepts(&r));
     }
+    #[test]
+    fn tls_failures_are_not_invented_http_responses() {
+        let e = json!({"kind":"tls","method":"TLS","protocol":"TLS","complete":true,"request_host":"gone.localhost","proxy_error":"tls_handshake"});
+        assert!(Filter::Errors.accepts(&e));
+        assert!(!Filter::Pending.accepts(&e));
+        assert!(!Filter::Code(5).accepts(&e));
+        assert!(query::matches(&e, &Value::Null, "type:tls host:gone"));
+        assert!(!query::matches(&e, &Value::Null, "type:http"));
+        assert!(!query::matches(&e, &Value::Null, "status:5xx"));
+        assert!(matches!(FlightKind::from_event(&e), FlightKind::Failed));
+    }
+
     #[test]
     fn selection_api_and_direct_categories() {
         let mut t = Traffic::default();

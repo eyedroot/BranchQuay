@@ -68,6 +68,29 @@ fn status(s: &State, p: Palette, w: f32) -> El {
     if w >= 820. && s.layout.font_size <= 16 {
         bar = bar.child(label(summary, 11., p.muted));
     }
+    let starting: Vec<_> = projects::sites(s)
+        .iter()
+        .filter(|site| !site["worker_of"].is_string() && site["starting"] == true)
+        .collect();
+    if let Some(site) = starting.first() {
+        let name = projects::display_name(site);
+        let mut text = format!("{} · {}", s.tr("Starting", "시작 중", "起動中"), name);
+        if starting.len() > 1 {
+            text.push_str(&format!(" +{}", starting.len() - 1));
+        }
+        let detail = starting
+            .iter()
+            .map(|site| projects::display_name(site))
+            .collect::<Vec<_>>()
+            .join("\n");
+        bar = bar.child(
+            label(text, 11., p.orange)
+                .key("starting-sites")
+                .help(detail)
+                .min_w(0.)
+                .max_w(220.),
+        );
+    }
     if w > 985. {
         let (title, color) = match s.services.data()["docker"].as_bool() {
             Some(true) => (
@@ -157,7 +180,9 @@ fn status(s: &State, p: Palette, w: f32) -> El {
         let mut requests = 0;
         let mut errors = 0;
         for event in s.snapshot["events"].as_array().into_iter().flatten() {
-            if event["kind"] != "tcp" {
+            if event["kind"] == "tls" {
+                errors += 1;
+            } else if event["kind"] != "tcp" {
                 requests += 1;
                 errors += usize::from(event["status"].as_u64().is_some_and(|v| v >= 400));
             }
@@ -172,7 +197,7 @@ fn status(s: &State, p: Palette, w: f32) -> El {
         }
     }
     bar = bar.child(spacer());
-    if s.busy && w > 860. {
+    if s.busy && starting.is_empty() && w > 860. {
         bar = bar.child(label(s.tr("Working…", "처리 중…", "処理中…"), 11., p.muted));
     }
     if s.copied_until.is_some() {
@@ -425,7 +450,8 @@ fn dialog(s: &State, p: Palette, w: f32, h: f32) -> El {
             );
     }
     if let Some(warning) = &s.warning {
-        content = content.child(notice(warning, p, width - 20.).absolute(10., height - 55.));
+        let (banner, h) = notice(s, warning, p, width - 28.);
+        content = content.child(banner.absolute(14., height - h - 12.));
     }
     let sheet = content
         .key(format!("sheet-{:?}", s.page))
@@ -456,26 +482,54 @@ fn dialog(s: &State, p: Palette, w: f32, h: f32) -> El {
         .child(sheet)
 }
 
-fn notice(message: &str, p: Palette, w: f32) -> El {
-    control_row()
+fn notice(s: &State, message: &str, p: Palette, w: f32) -> (El, f32) {
+    let font = s.layout.font_size as f32;
+    let available = (w - 100.).max(100.);
+    let lines = message
+        .lines()
+        .take(3)
+        .map(|line| {
+            let width = line
+                .chars()
+                .take(1_024)
+                .map(|c| if c.is_ascii() { 0.57 } else { 1. })
+                .sum::<f32>()
+                * font;
+            (width / available).ceil().max(1.) as usize
+        })
+        .sum::<usize>()
+        .clamp(1, 3);
+    let h = (font * 1.5 * lines as f32 + 18.).ceil().max(44.);
+    let background = Color::srgb(if p.dark { 0x39272c } else { 0xfff3f3 });
+    let banner = control_row()
         .key("notice")
+        .role("alert")
         .w(w)
-        .h(42.)
-        .px(11.)
-        .gap(9.)
-        .fill(p.card)
-        .border(1., p.red.alpha(0.45))
+        .h(h)
+        .px(12.)
+        .gap(10.)
+        .fill(background)
+        .border(1., p.red.alpha(0.31))
         .radius(9.)
+        .child(icon("alert", 18., p.red).key("notice-icon"))
         .child(
-            label(message, 12., p.red)
+            label(message, 13., p.red)
+                .key("notice-message")
+                .wrap_anywhere()
+                .max_lines(lines)
                 .selectable(true)
                 .help(message.to_owned())
                 .min_w(0.)
                 .grow(1.),
         )
-        .child(tool("dismiss-warning", "close", "Close", p, |s| {
-            s.warning = None
-        }))
+        .child(tool(
+            "dismiss-warning",
+            "close",
+            s.tr("Dismiss", "닫기", "閉じる"),
+            p,
+            |s| s.warning = None,
+        ));
+    (banner, h)
 }
 
 pub fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
@@ -496,8 +550,10 @@ pub fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
     if let Some(warning) = &s.warning
         && matches!(s.page, Page::Traffic | Page::Logs)
     {
-        area_h -= 42.;
-        content = content.child(notice(warning, p, main_w));
+        let (banner, height) = notice(s, warning, p, main_w - 28.);
+        let block_height = height + 20.;
+        area_h -= block_height;
+        content = content.child(col().size(main_w, block_height).center().child(banner));
     }
     let area = if s.page == Page::Logs {
         projects::logs(s, p)

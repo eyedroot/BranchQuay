@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -12,7 +13,7 @@ from pathlib import Path
 from rune_live import PORT, Desktop, Upstream, api
 from rune_workspace import enter, key
 
-from desktop import check_ports, wait_until
+from desktop import check_ports, site_address, wait_until
 
 
 def pick(app, path):
@@ -129,7 +130,7 @@ def debug(app, home, site):
     app.expect("project-inspector")
     expected = next(p for p in api("state")["projects"] if p["id"] == entries[1])
     assert any(
-        el.get("key") == "open-project" and el.get("text") == expected["domain"]
+        el.get("key") == "open-project" and el.get("text") == expected["url"]
         for el in app.elements()
     )
     print("Quick search opened the second result with Down and Return")
@@ -149,8 +150,9 @@ def debug(app, home, site):
     app.tap("prompt-confirm")
     wait_until(lambda: api("state")["capture"], 10)
     context = ssl.create_default_context(cafile=str(home / "ca.pem"))
+    url = site_address(site, PORT)
     client = http.client.HTTPSConnection(
-        "localhost", PORT + 1, timeout=10, context=context
+        "localhost", url.port or 443, timeout=10, context=context
     )
 
     def send(index):
@@ -159,7 +161,7 @@ def debug(app, home, site):
             f"/orders/{index}",
             b'{"category":"widgets"}',
             {
-                "Host": f"{site['domain']}:{PORT + 1}",
+                "Host": url.netloc,
                 "Content-Type": "application/json",
                 "traceparent": f"00-{TRACE_ID}-1111222233334444-01",
             },
@@ -262,6 +264,60 @@ def debug(app, home, site):
         api("stop", {"id": site["id"]})
 
 
+def failed_destinations(app, home):
+    if app.has("reset-target"):
+        app.tap("reset-target")
+    app.tap("traffic-filter-0")
+    offline = next(p for p in api("state")["projects"] if not p["trusted"])
+    target = site_address(offline, PORT)
+    context = ssl.create_default_context(cafile=str(home / "ca.pem"))
+    port = target.port or 443
+    for host, reason in [
+        (target.netloc, "start_failed"),
+        ("unregistered.localhost", "unknown_site"),
+    ]:
+        conn = http.client.HTTPSConnection("localhost", port, timeout=5, context=context)
+        try:
+            conn.request("GET", "/health", headers={"Host": host})
+            response = conn.getresponse()
+            assert response.status == 502
+            response.read()
+        finally:
+            conn.close()
+        event = api("state")["events"][0]
+        assert event["request_host"] == host and event["proxy_error"] == reason
+        app.expect(f"destination-{event['to']}")
+        app.tap(f"request-{event['id']}")
+        app.expect(f"inspect-{event['id']}-Overview")
+        app.expect("proxy-failure")
+        assert any(e.get("text") == f"https://{host}/health" for e in app.elements())
+        if reason == "unknown_site":
+            assert not app.has("copy-curl")
+        app.tap("close-inspector")
+    try:
+        with socket.create_connection(("127.0.0.1", port), 5) as raw:
+            with context.wrap_socket(raw, server_hostname="old-web.localhost"):
+                raise AssertionError("An unregistered domain passed verification")
+    except ssl.SSLCertVerificationError:
+        pass
+    wait_until(lambda: api("state")["events"][0].get("kind") == "tls", 5)
+    event = api("state")["events"][0]
+    app.tap("traffic-filter-4")
+    app.tap(f"request-{event['id']}")
+    app.expect(f"inspect-{event['id']}-Overview")
+    app.expect("proxy-failure")
+    assert not app.has("copy-curl") and not app.has("inspector-tabs")
+    assert not app.has("pin-request")
+    assert any(e.get("text") == event["request_host"] for e in app.elements())
+    assert not any(p["running"] for p in api("state")["projects"])
+    app.tap("close-inspector")
+    key(app, "f", command=True)
+    enter(app, "host:old-web type:tls")
+    app.expect(f"request-{event['id']}")
+    assert not app.has(f"request-{event['id']-1}")
+    print("Blocked start, unregistered Host, TLS handshake, graph, details and host search passed")
+
+
 def main():
     with tempfile.TemporaryDirectory() as work:
         home = Path(work).resolve() / "profile"
@@ -281,6 +337,7 @@ def main():
             try:
                 app.call("hello")
                 debug(app, home, register(app, root))
+                failed_destinations(app, home)
             finally:
                 app.close()
                 server.shutdown()

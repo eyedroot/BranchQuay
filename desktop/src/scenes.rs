@@ -5,6 +5,18 @@ pub const SCENES: &[Scene] = &[
     ("projects", projects),
     ("traffic", traffic),
     ("developer", developer),
+    ("destinations", destinations),
+    ("failed-request", |s| {
+        destinations(s);
+        let failure = s.snapshot["events"][0].clone();
+        let id = failure["id"].as_u64().unwrap();
+        s.traffic.open(id);
+        s.traffic.receive(id, failure);
+    }),
+    ("warning", |s| {
+        developer(s);
+        s.error("Broken dependency link for @example/design-system. Run pnpm install at the workspace root before starting dashboard.".into());
+    }),
     ("resources", |s| {
         developer(s);
         s.navigate(Page::Usage);
@@ -58,7 +70,7 @@ pub const SCENES: &[Scene] = &[
         traffic(s);
         s.select_node("studio");
         environment::open(s, "studio");
-        s.env.receive("env/read", json!({"file":".env.local","content":"APP_MODE=development\nLOCAL_PORT=3000\nCACHE_HOST=127.0.0.1\nCACHE_PORT=6379\n"}));
+        s.env.receive("env/read", json!({"file":".env","content":"# Local application\nAPP_MODE=development\nAPP_NAME=\"Studio\"\nLOCAL_PORT=3000\nDEBUG=true\n\n# Cache\nCACHE_HOST=127.0.0.1\nCACHE_PORT=6379\nCACHE_PREFIX='studio:dev'\n\n# Features\nexport FEATURE_SEARCH=true\nFEATURE_PREVIEW=false\n"}));
     }),
     ("idle", |s| {
         projects(s);
@@ -201,6 +213,36 @@ fn developer(s: &mut State) {
     s.select_node("api");
 }
 
+fn destinations(s: &mut State) {
+    developer(s);
+    s.services
+        .receive("services/list", json!({"docker":true,"instances":[]}));
+    let mut snapshot = s.snapshot.clone();
+    let projects = snapshot["projects"].as_array_mut().unwrap();
+    projects.retain(|site| matches!(site["id"].as_str(), Some("studio" | "api" | "api-feature")));
+    for site in projects {
+        let host = match site["id"].as_str() {
+            Some("api") => "api-main-09abcd.localhost",
+            Some("api-feature") => "api-feature-21a7bc.localhost",
+            _ => "studio-main-1bd03e.localhost",
+        };
+        site["domain"] = json!(host);
+        site["url"] = json!(format!("https://{host}"));
+        site["dependency_ids"] = json!([]);
+    }
+    snapshot["containers"] = json!([]);
+    snapshot["events"] = json!([
+        {"id":107,"at":1780047021000u64,"from":"studio","to":"api-feature","request_host":"api-feature-21a7bc.localhost","request_scheme":"https","method":"GET","path":"/v1/orders","status":502,"proxy_error":"start_failed","complete":true,"duration_ms":17},
+        {"id":106,"at":1780047020000u64,"from":"studio","to":"unrouted:api-retired.localhost","request_host":"api-retired.localhost","request_scheme":"https","method":"GET","path":"/v1/users","status":502,"proxy_error":"unknown_site","complete":true,"duration_ms":1},
+        {"id":105,"at":1780047019000u64,"from":"studio","to":"api","request_host":"api-main-09abcd.localhost","request_scheme":"https","method":"GET","path":"/v1/orders","status":200,"complete":true,"duration_ms":34},
+        {"id":104,"at":1780047018000u64,"from":"Client","to":"studio","request_host":"studio-main-1bd03e.localhost","method":"GET","path":"/health","status":200,"complete":true,"duration_ms":1},
+        {"id":103,"at":1780047017000u64,"from":"Browser","to":"studio","request_host":"studio-main-1bd03e.localhost","method":"GET","path":"/","status":200,"complete":true,"duration_ms":58},
+        {"id":102,"at":1780047016000u64,"from":"Browser","to":"api","request_host":"api-main-09abcd.localhost","method":"GET","path":"/v1/version","status":200,"complete":true,"duration_ms":12}
+    ]);
+    s.update_snapshot(snapshot);
+    s.select_node("studio");
+}
+
 fn inspect(s: &mut State, index: usize) {
     traffic(s);
     let mut event = s.snapshot["events"][index].clone();
@@ -273,10 +315,75 @@ mod tests {
         rt.frame(0.05);
     }
     #[test]
+    fn environment_edits_scroll_inside_the_sheet() {
+        let mut rt = mount("environment", 900., 620.);
+        assert!(rt.find("env-content").is_some());
+        rt.update(|s, tx| {
+            let content: String = (0..300).map(|i| format!("DEMO_{i}=value_{i}\n")).collect();
+            s.env
+                .receive("env/read", json!({"file":".env","content":content}));
+            tx.instant();
+        });
+        rt.frame(0.05);
+        let header = rt.find("env-files").unwrap();
+        let (x, y) = rt.find("env-scroll").unwrap();
+        rt.wheel_event(
+            rune::WheelEvent::new(0., -110.)
+                .at(x, y)
+                .phase(rune::GesturePhase::Began)
+                .precise(true)
+                .notch(false),
+        );
+        rt.frame(0.05);
+        assert!(rt.scroll_offset_f64("env-scroll").unwrap().1 > 50.);
+        assert_eq!(rt.find("env-files").unwrap(), header);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for key in [Key::Text("한글".into()), Key::Enter] {
+            rt.key(KeyEvent {
+                key,
+                mods: rune::Mods::NONE,
+            });
+            rt.frame(0.05);
+        }
+        assert!(rt.state.env.dirty());
+        assert!(rt.find("env-save").is_some());
+        rt.update(|s, tx| {
+            s.blurred = true;
+            s.activity();
+            tx.instant();
+        });
+        rt.frame(0.05);
+        assert!(rt.find("env-content").is_none());
+        assert!(rt.find("env-hidden").is_some());
+        assert!(rt.state.env.dirty());
+    }
+
+    #[test]
+    fn warning_leaves_space_for_the_workspace_and_is_dismissible() {
+        for width in [820., 1280., 1760.] {
+            let mut rt = mount("warning", width, 660.);
+            let (_, bar_y) = rt.find("toolbar").unwrap();
+            let (_, notice_y) = rt.find("notice").unwrap();
+            let (x, close_y) = rt.find("dismiss-warning").unwrap();
+            assert!(notice_y - bar_y >= 54.);
+            assert!(width - x >= 34.);
+            assert!((close_y - notice_y).abs() < 0.51);
+            click(&mut rt, "dismiss-warning");
+            assert!(rt.find("notice").is_none());
+        }
+    }
+
+    #[test]
     fn sidebar_scroll_moves_rows_without_moving_the_workspace() {
-        for count in [16, 80] {
+        for (count, collapsed) in [(16, false), (80, false), (30, true)] {
             let mut state = State::default();
             traffic(&mut state);
+            if collapsed {
+                state.layout.collapsed = true;
+                state.layout.dense = true;
+                state.layout.font_size = 20;
+            }
             let mut snapshot = state.snapshot.clone();
             snapshot["projects"] = Value::Array((0..count).map(|i| json!({"id":format!("p{i}"),"name":format!("Site {i:03}"),"branch":"main","runtime":"process","path":format!("/sample/{i}")})).collect());
             state.update_snapshot(snapshot);
@@ -600,6 +707,21 @@ mod tests {
     }
 
     #[test]
+    fn unregistered_destination_filters_the_requested_host_without_site_controls() {
+        let mut rt = mount("destinations", 1300., 850.);
+        click(&mut rt, "node-unrouted:api-retired.localhost");
+        assert!(rt.find("unregistered-host").is_some());
+        assert!(rt.find("request-106").is_some());
+        assert!(rt.find("request-107").is_none());
+        assert!(rt.find("project-action").is_none());
+        assert!(rt.find("open-project").is_none());
+        click(&mut rt, "node-api-feature");
+        assert!(rt.find("project-action").is_some());
+        assert!(rt.find("request-107").is_some());
+        assert!(rt.find("request-106").is_none());
+    }
+
+    #[test]
     fn selecting_a_site_exposes_only_the_related_route_labels() {
         let mut rt = mount("traffic", 1280., 820.);
         assert!(rt.find("edge-label-studio-api").is_none());
@@ -631,6 +753,155 @@ mod tests {
         click(&mut rt, "project-api");
         assert_eq!(rt.state.traffic.node(), Some("api"));
         assert!(rt.find("request-99").is_some());
+    }
+
+    #[test]
+    fn scrolling_long_settings_keeps_the_heading_and_last_action_reachable() {
+        let mut rt = mount("settings", 960., 670.);
+        rt.update(|s, tx| {
+            s.layout.settings_size = [716., 424.];
+            s.layout.font_size = 20;
+            s.lang = Language::Japanese;
+            tx.instant();
+        });
+        rt.frame(0.05);
+        for (tab, scroll, last) in [
+            ("settings-status", "settings-scroll-Status", "check-dotnet"),
+            (
+                "settings-shortcuts",
+                "settings-scroll-Shortcuts",
+                "reset-shortcuts",
+            ),
+            (
+                "settings-appearance",
+                "settings-scroll-Appearance",
+                "appearance-motion",
+            ),
+        ] {
+            click(&mut rt, tab);
+            let title = rt.find("settings-title").unwrap();
+            let close = rt.find("close-settings").unwrap();
+            let (x, y) = rt.find(scroll).unwrap();
+            let bottom = rt.find("sheet-Settings").unwrap().1 + 424. / 2. - 18.;
+            assert!(rt.find(last).unwrap().1 > bottom, "{last}");
+            for _ in 0..8 {
+                rt.wheel_event(
+                    rune::WheelEvent::new(0., -125.)
+                        .at(x, y)
+                        .precise(true)
+                        .notch(false),
+                );
+                rt.frame(0.05);
+            }
+            let last_y = rt.find(last).unwrap().1;
+            assert!(
+                last_y > title.1 && last_y + 15. <= bottom + 1.,
+                "{last} {last_y} {bottom}"
+            );
+            assert_eq!(rt.find("settings-title"), Some(title));
+            assert_eq!(rt.find("close-settings"), Some(close));
+        }
+        click(&mut rt, "settings-runtime");
+        assert!(rt.find("select-idle").is_some());
+    }
+
+    #[test]
+    fn project_folders_follow_resizing_and_only_separate_adjacent_rows() {
+        let mut rt = mount("settings", 1400., 950.);
+        click(&mut rt, "settings-folders");
+        for dx in [150., -180.] {
+            let (x, y) = rt.find("resize-settings").unwrap();
+            let browse = rt.find("browse").unwrap().0;
+            let remove = rt.find("remove-~/Projects").unwrap().0;
+            rt.pointer_down(x, y);
+            rt.pointer_move(x + dx / 2., y);
+            rt.frame(0.02);
+            rt.pointer_move(x + dx, y);
+            rt.pointer_up(x + dx, y);
+            rt.frame(0.05);
+            assert!((rt.find("browse").unwrap().0 - browse - dx).abs() < 1.);
+            assert!((rt.find("remove-~/Projects").unwrap().0 - remove - dx).abs() < 1.);
+        }
+        assert!(rt.find("folder-divider-1").is_some());
+        assert!(rt.find("folder-divider-2").is_none());
+        rt.update(|s, tx| {
+            let mut snapshot = s.snapshot.clone();
+            snapshot["roots"].as_array_mut().unwrap().pop();
+            s.update_snapshot(snapshot);
+            tx.instant();
+        });
+        rt.frame(0.05);
+        assert!(rt.find("folder-divider-1").is_none());
+    }
+
+    #[test]
+    fn theme_selection_tracks_the_preview_without_shifting_the_grid() {
+        let mut rt = mount("settings", 1280., 900.);
+        for (width, font) in [(716., 13), (1050., 20)] {
+            rt.update(|s, tx| {
+                s.layout.settings_size = [width, 780.];
+                s.layout.font_size = font;
+                tx.instant();
+            });
+            rt.frame(0.05);
+            let positions = |rt: &Runtime<State>| {
+                (0..10)
+                    .map(|i| rt.find(&format!("theme-{i}")).unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let before = positions(&rt);
+            for i in [5, 9, 2, 0] {
+                click(&mut rt, &format!("theme-{i}"));
+                assert_eq!(rt.state.layout.theme, i);
+                assert_eq!(positions(&rt), before);
+                for (j, &(x, _)) in before.iter().enumerate() {
+                    let preview = rt.find(&format!("theme-preview-{j}")).unwrap();
+                    let name = rt.find(&format!("theme-name-{j}")).unwrap();
+                    assert!((preview.0 - x).abs() < 1. && (name.0 - x).abs() < 1.);
+                    assert!(name.1 > preview.1);
+                    assert_eq!(rt.find(&format!("theme-check-{j}")).is_some(), i == j);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn graph_drag_moves_fitted_nodes_and_fit_resets_the_view() {
+        let mut rt = mount("destinations", 1800., 960.);
+        let (x, y) = rt.find("flow-graph").unwrap();
+        let before = rt.find("node-api").unwrap();
+        let controls = rt.find("flow-fit").unwrap();
+        rt.pointer_down(x, y - 115.);
+        rt.pointer_move(x + 20., y - 105.);
+        rt.frame(0.02);
+        rt.pointer_move(x + 72., y - 79.);
+        rt.pointer_up(x + 72., y - 79.);
+        rt.frame(0.05);
+        let after = rt.find("node-api").unwrap();
+        assert!(
+            (after.0 - before.0 - 72.).abs() < 1. && (after.1 - before.1 - 36.).abs() < 1.,
+            "{before:?} {after:?}"
+        );
+        assert_eq!(controls, rt.find("flow-fit").unwrap());
+        assert!((rt.find("lane-2").unwrap().0 - after.0).abs() < 1.);
+        click(&mut rt, "flow-fit");
+        assert_eq!(before, rt.find("node-api").unwrap());
+    }
+
+    #[test]
+    fn graph_titles_center_on_each_column() {
+        let rt = mount("destinations", 1500., 900.);
+        for (lane, node) in [
+            ("lane-0", "node-Browser"),
+            ("lane-1", "node-studio"),
+            ("lane-2", "node-api"),
+            ("lane-3", "node-unrouted:api-retired.localhost"),
+        ] {
+            assert!(
+                (rt.find(lane).unwrap().0 - rt.find(node).unwrap().0).abs() < 1.,
+                "{lane}"
+            );
+        }
     }
 
     #[test]

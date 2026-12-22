@@ -495,6 +495,18 @@ impl Services {
     pub fn take_scope_change(&self) -> bool {
         std::mem::take(&mut self.running.lock().unwrap().changed)
     }
+    pub(crate) fn connection_port(&self, id: &str, key: &str) -> Result<u16> {
+        let items = self.load()?;
+        let instance = items
+            .iter()
+            .find(|item| item.id == id && !item.archived)
+            .context("Unknown service")?;
+        let matches = crate::CONNECTION_TARGETS
+            .iter()
+            .any(|(field, kinds)| *field == key && kinds.contains(&instance.kind.as_str()));
+        ensure!(matches, "Service type does not match connection");
+        Ok(instance.port)
+    }
     fn store(&self, items: &[Instance]) -> Result<()> {
         let f = tempfile::NamedTempFile::new_in(&self.dir)?;
         serde_json::to_writer_pretty(&f, items)?;

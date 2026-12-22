@@ -13,7 +13,8 @@ pub fn port() -> u16 {
     {
         return value.parse().unwrap_or(0);
     }
-    std::env::var("BRANCHQUAY_PORT").map_or(47831, |v| v.parse().unwrap_or(0))
+    std::env::var("BRANCHQUAY_PORT")
+        .map_or(branchquay::DEFAULT_ADMIN_PORT, |v| v.parse().unwrap_or(0))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +39,7 @@ impl Interest {
 }
 
 pub struct Client {
+    pub certificates: mpsc::Sender<crate::certificates::Request>,
     commands: mpsc::Sender<(&'static str, Value)>,
     view: watch::Sender<Interest>,
 }
@@ -99,15 +101,30 @@ impl Session {
         let (commands, rx) = mpsc::channel(2);
         let (view, interest) = watch::channel(Interest::Paused);
         let (stop, stopped) = oneshot::channel();
+        let (certificates, actions) = mpsc::channel(1);
         let worker_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
             .enable_time()
             .build()
             .map_err(|e| e.to_string())?;
+        worker_runtime.spawn(crate::certificates::worker(
+            engine.clone(),
+            app.clone(),
+            actions,
+        ));
         session.worker = Some(thread::spawn(move || {
             worker_runtime.block_on(pump(engine, app, rx, interest, changes, stopped));
         }));
         session.stop = Some(stop);
-        Ok((session, Client { commands, view }, snapshot))
+        Ok((
+            session,
+            Client {
+                commands,
+                view,
+                certificates,
+            },
+            snapshot,
+        ))
     }
 
     fn close(&mut self) -> Result<(), String> {
@@ -387,7 +404,12 @@ async fn pump(
             tx.instant();
             let mut changed = false;
             for item in batch {
+                let opened_file = matches!(&item, Delivery::Result("env/open" | "env/read", Ok(_)));
                 changed |= item.apply(s);
+                if opened_file && s.page == Page::Environment && s.env.visible(s) {
+                    tx.focus("env-content", false);
+                    tx.scroll_to("env-scroll", 0., 0.);
+                }
             }
             let _ = applied.send(());
             changed

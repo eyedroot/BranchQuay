@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod bridge;
+mod certificates;
 mod design;
 mod environment;
 mod import;
@@ -53,11 +54,13 @@ struct State {
     page: Page,
     lang: Language,
     busy: bool,
+    awaiting_first_frame: bool,
     blurred: bool,
     hidden: bool,
     layout: layout::Layout,
     usage: usage::Usage,
     settings: settings::Tab,
+    certificates: certificates::Manager,
     tools: Vec<(&'static str, bool)>,
     rebinding: Option<usize>,
     jump: jump::Jump,
@@ -93,6 +96,9 @@ impl State {
         !self.hidden && self.page == Page::Traffic
     }
     fn interest(&self) -> Interest {
+        if self.awaiting_first_frame {
+            return Interest::Paused;
+        }
         if self.traffic_visible() && self.blurred {
             return Interest::VisibleTraffic(self.traffic.requested());
         }
@@ -148,7 +154,10 @@ impl State {
             self.review = None;
         }
         self.rebinding = None;
-        self.projects.dismiss();
+        self.certificates.cancel_confirmation();
+        if self.page != Page::Trust && page != Page::Trust {
+            self.projects.dismiss();
+        }
         self.traffic.pause();
         self.page = page;
         self.warning = None;
@@ -160,6 +169,9 @@ impl State {
         if page == Page::Settings && self.snapshot["roots"].as_array().is_none_or(Vec::is_empty) {
             self.settings = settings::Tab::Folders;
         }
+        if page == Page::Settings && self.settings == settings::Tab::Status {
+            installation::check_tools(self);
+        }
         self.sync_interest();
     }
     fn open_palette(&mut self) {
@@ -167,6 +179,9 @@ impl State {
         self.next_focus = Some("palette-input");
     }
     fn dismiss_dialog(&mut self) {
+        if self.page == Page::Settings && self.certificates.cancel_confirmation() {
+            return;
+        }
         if self.page == Page::Import && self.import.from_settings {
             projects::folder(self);
         } else {
@@ -378,6 +393,15 @@ impl State {
                     self.navigate(Page::Traffic);
                 }
             }
+            Ok(value) if op == "worktree-route" => {
+                if let Some(receiver) = value["receiver"].as_str()
+                    && self.projects.route_applied(self.traffic.node())
+                {
+                    self.traffic.set_node(Some(receiver));
+                    self.remember_site(receiver);
+                    self.sync_interest();
+                }
+            }
             Ok(_) if op == "add" => {
                 self.projects.finish_edit();
                 if self.page == Page::Import
@@ -404,7 +428,9 @@ impl State {
     }
     fn refresh(&mut self) {
         self.warning = None;
-        if matches!(self.page, Page::Logs | Page::Services)
+        if self.page == Page::Settings && self.settings == settings::Tab::Status {
+            installation::check_tools(self);
+        } else if matches!(self.page, Page::Logs | Page::Services)
             || matches!(self.interest(), Interest::DockerSettings)
         {
             if let Some(c) = &self.client {
@@ -464,7 +490,23 @@ impl State {
         self.sync_interest();
     }
     fn open_url(&mut self, address: &str) {
-        if !allowed(address) {
+        if !allowed(address)
+            && !projects::sites(self).iter().any(|site| {
+                let (Some(base), Some(path)) = (site["url"].as_str(), site["open_path"].as_str())
+                else {
+                    return false;
+                };
+                site["open_url"] == address
+                    && allowed(base)
+                    && base.starts_with("https://")
+                    && path.starts_with('/')
+                    && !path.starts_with("//")
+                    && path
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'-'))
+                    && address.strip_prefix(base) == Some(path)
+            })
+        {
             self.error(
                 self.tr(
                     "Unsupported address",
@@ -512,9 +554,9 @@ fn allowed(address: &str) -> bool {
             .is_some_and(|id| {
                 !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
             }),
-        ("https", Some(host), Some(port)) => {
+        ("https", Some(host), port) => {
             host.ends_with(".localhost")
-                && Some(port) == bridge::port().checked_add(1)
+                && (port.is_none() || port == bridge::port().checked_add(1))
                 && url.path() == "/"
         }
         ("http", Some("127.0.0.1"), Some(1..)) => url.path() == "/",
@@ -686,6 +728,9 @@ fn run() -> Result<(), String> {
     .on_focus(|s, focused, tx| {
         tx.instant();
         s.blurred = !focused;
+        if focused && s.page == Page::Settings && s.settings == settings::Tab::Status {
+            certificates::check(s);
+        }
         s.activity();
     })
     .on_visibility(|s, visible, tx| {
@@ -746,17 +791,22 @@ fn run() -> Result<(), String> {
     } else {
         app
     };
-    app.init(move || {
-        let s = State {
-            client: Some(client),
-            session: Some(session),
-            snapshot,
-            lang,
-            layout,
-            ..State::default()
-        };
-        s.sync_interest();
-        s
+    let ready = app.handle();
+    app.on_ready(move |_| {
+        ready.update_if(|s, _| {
+            s.awaiting_first_frame = false;
+            s.sync_interest();
+            false
+        });
+    })
+    .init(move || State {
+        client: Some(client),
+        session: Some(session),
+        snapshot,
+        lang,
+        layout,
+        awaiting_first_frame: true,
+        ..State::default()
     })
     .try_run()
 }
@@ -768,6 +818,7 @@ mod tests {
     fn opens_only_dashboard_and_local_routes() {
         for base in [
             "http://127.0.0.1:8050",
+            "https://studio.localhost/",
             "https://studio.localhost:47832/",
             "https://supabase.com/dashboard/project/abc-2",
         ] {
@@ -779,11 +830,50 @@ mod tests {
             "https://supabase.com/dashboard/project/abc/billing",
             "http://foo@127.0.0.1:1234/",
             "https://foo.localhost:47832/x",
+            "https://studio.localhost:47831/",
+            "https://studio.localhost.example/",
             "http://localhost:1234/",
         ] {
             assert!(!allowed(address), "{address}");
         }
     }
+    #[test]
+    fn opens_only_the_registered_documentation_path_on_the_site() {
+        let mut s = State {
+            snapshot: json!({"projects":[{
+                "id":"docs",
+                "url":"https://docs.localhost",
+                "open_url":"https://docs.localhost/api/reference",
+                "open_path":"/api/reference"
+            }]}),
+            ..Default::default()
+        };
+        s.open_url("https://docs.localhost/api/reference");
+        assert!(s.warning.is_none());
+        for address in [
+            "https://docs.localhost/other",
+            "https://outside.example/api/reference",
+            "https://docs.localhost/api/reference?key=value",
+        ] {
+            s.warning = None;
+            s.open_url(address);
+            assert!(s.warning.is_some());
+        }
+    }
+    #[test]
+    fn first_frame_precedes_live_updates_and_respects_hidden_windows() {
+        let mut s = State {
+            awaiting_first_frame: true,
+            ..State::default()
+        };
+        assert_eq!(s.interest(), Interest::Paused);
+        s.hidden = true;
+        s.awaiting_first_frame = false;
+        assert_eq!(s.interest(), Interest::Paused);
+        s.hidden = false;
+        assert_eq!(s.interest(), Interest::Traffic(None));
+    }
+
     #[test]
     fn visible_traffic_remains_live_without_focus_until_occluded() {
         let mut s = State::default();

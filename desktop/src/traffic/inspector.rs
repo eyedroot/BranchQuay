@@ -1,4 +1,4 @@
-use super::{byte_size, endpoint, items, name, string, tcp};
+use super::{byte_size, endpoint, items, name, string, tcp, tls};
 use crate::{State, design::*};
 use rune::{El, ScrollSpec, TextEdit, TextStyle, col, text};
 use serde_json::Value;
@@ -52,7 +52,7 @@ fn body_search(s: &mut State) -> &mut TextEdit {
 }
 
 fn can_pin(detail: &Value) -> bool {
-    !tcp(detail) && detail["complete"] == true && detail["id"].as_u64().is_some()
+    !tcp(detail) && !tls(detail) && detail["complete"] == true && detail["id"].as_u64().is_some()
 }
 
 fn route(snapshot: &Value, event: &Value) -> Option<Url> {
@@ -76,8 +76,35 @@ fn route(snapshot: &Value, event: &Value) -> Option<Url> {
     Some(url)
 }
 
+fn requested_url(event: &Value) -> Option<String> {
+    let scheme = event["request_scheme"].as_str()?;
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let host = event["request_host"].as_str()?;
+    let path = event["path"].as_str()?.split(['?', '#']).next()?;
+    if !path.starts_with('/') || path.starts_with("//") || path.contains('\\') {
+        return None;
+    }
+    let base = Url::parse(&format!("{scheme}://{host}/")).ok()?;
+    if !base.username().is_empty()
+        || base.password().is_some()
+        || base.host_str().is_none()
+        || base.path() != "/"
+        || base.query().is_some()
+        || base.fragment().is_some()
+    {
+        return None;
+    }
+    let url = base.join(path).ok()?;
+    (url.origin() == base.origin()).then(|| url.to_string())
+}
+
 fn curl(snapshot: &Value, event: &Value) -> Option<String> {
     let url = route(snapshot, event)?;
+    if event["request_host"].is_string() && requested_url(event)?.as_str() != url.as_str() {
+        return None;
+    }
     let method = event["method"].as_str()?;
     if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-') {
         return None;
@@ -423,12 +450,24 @@ fn http_details(s: &State, d: &Value, p: Palette, body: Option<&str>, width: f32
     match s.traffic.tab {
         Tab::Overview => {
             let pending = s.tr("Pending", "진행 중", "処理中");
-            if let Some(url) = route(&s.snapshot, d) {
+            let failure = super::failure_stage(s, d);
+            if let Some(reason) = failure {
+                list = list.child(
+                    control_row()
+                        .key("proxy-failure")
+                        .gap(6.)
+                        .child(icon("alert", 15., p.red))
+                        .child(bold(reason, 13., p.red).wrap()),
+                );
+            }
+            if let Some(url) =
+                requested_url(d).or_else(|| route(&s.snapshot, d).map(|url| url.to_string()))
+            {
                 list = list.child(
                     col()
                         .gap(3.)
                         .child(bold("URL", 11.5, p.muted))
-                        .child(wrap(url.as_str(), p)),
+                        .child(wrap(url, p)),
                 );
             } else {
                 list = list.child(fact(s.tr("Path", "경로", "パス"), string(d, "path"), p));
@@ -480,6 +519,9 @@ fn http_details(s: &State, d: &Value, p: Palette, body: Option<&str>, width: f32
                     ),
                     p,
                 ));
+            if let Some(host) = d["request_host"].as_str().filter(|host| !host.is_empty()) {
+                list = list.child(fact(s.tr("Host", "요청 도메인", "リクエスト先"), host, p));
+            }
             if let Some(version) = d["http_version"].as_str() {
                 list = list.child(fact(
                     s.tr("HTTP version", "HTTP 버전", "HTTP バージョン"),
@@ -502,7 +544,9 @@ fn http_details(s: &State, d: &Value, p: Palette, body: Option<&str>, width: f32
                     ));
                 }
             }
-            if let Some(err) = d["error"].as_str() {
+            if failure.is_none()
+                && let Some(err) = d["error"].as_str()
+            {
                 list = list.child(wrap(err, p));
             }
             list = pairs(
@@ -654,7 +698,7 @@ fn http_details(s: &State, d: &Value, p: Palette, body: Option<&str>, width: f32
 
 pub(super) fn view(s: &State, p: Palette, w: f32) -> El {
     let item = s.traffic.detail.as_ref();
-    let direct = item.is_some_and(tcp);
+    let direct = item.is_some_and(|d| tcp(d) || tls(d));
     let title = if direct {
         s.tr("Connection details", "연결 상세", "接続の詳細")
     } else {
@@ -833,7 +877,18 @@ pub(super) fn view(s: &State, p: Palette, w: f32) -> El {
         }
         panel = panel.child(tabs);
     }
-    let content = if direct {
+    let content = if tls(d) {
+        col()
+            .gap(10.)
+            .child(bold(super::failure_stage(s, d).unwrap_or("TLS"), 14., p.red).key("proxy-failure"))
+            .child(fact(s.tr("Domain", "요청 도메인", "リクエスト先"), string(d, "request_host"), p))
+            .child(fact(s.tr("Time", "시각", "時刻"), s.traffic.clock(d), p))
+            .child(label(s.tr(
+                "The TLS connection ended before the proxy received an HTTP request. Check the site address and certificate trust.",
+                "HTTP 요청을 받기 전에 TLS 연결이 끊겼습니다. 사이트 주소와 인증서 신뢰 설정을 확인하세요.",
+                "HTTP リクエストの前に TLS 接続が終了しました。サイトのアドレスと証明書の信頼設定を確認してください。",
+            ), 12., p.muted).wrap())
+    } else if direct {
         tcp_details(s, d, p)
     } else {
         http_details(s, d, p, body, w)
@@ -860,10 +915,39 @@ mod tests {
             curl(&snapshot, &data).unwrap(),
             "curl -X 'POST' 'https://studio.localhost:47832/orders'"
         );
+        let clean = json!({"projects":[{"id":"api","url":"https://studio.localhost"}]});
+        assert_eq!(
+            curl(&clean, &data).unwrap(),
+            "curl -X 'POST' 'https://studio.localhost/orders'"
+        );
         for path in ["//outside.example/", "/\\outside.example", "outside"] {
             data["path"] = json!(path);
             assert!(curl(&snapshot, &data).is_none());
         }
+    }
+    #[test]
+    fn changed_site_origin_does_not_redirect_curl_to_another_environment() {
+        let snapshot = json!({"projects":[{"id":"api","url":"https://current.localhost"}]});
+        let d = json!({"to":"api","method":"GET","path":"/orders","request_host":"prior.localhost","request_scheme":"https"});
+        assert_eq!(
+            requested_url(&d).as_deref(),
+            Some("https://prior.localhost/orders")
+        );
+        assert!(curl(&snapshot, &d).is_none());
+        assert!(!can_pin(&json!({"id":9,"kind":"tls","complete":true})));
+    }
+
+    #[test]
+    fn original_host_survives_project_changes_without_enabling_replay() {
+        let event = json!({"to":"unrouted:missing.localhost", "request_host":"missing.localhost:47832", "request_scheme":"https", "path":"/orders?secret=omit", "method":"GET"});
+        assert_eq!(
+            requested_url(&event).as_deref(),
+            Some("https://missing.localhost:47832/orders")
+        );
+        assert!(curl(&json!({"projects":[]}), &event).is_none());
+        let mut invalid = event.clone();
+        invalid["request_host"] = json!("user@evil.example");
+        assert!(requested_url(&invalid).is_none());
     }
     #[test]
     fn json_tree_expands_searches_and_limits_rows() {

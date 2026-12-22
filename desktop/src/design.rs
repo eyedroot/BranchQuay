@@ -307,6 +307,10 @@ pub fn icon(name: &str, px: f32, color: Color) -> El {
         }};
     }
     let symbol = match name {
+        "alert" => line!(
+            "alert",
+            "M21 12A9 9 0 1 1 3 12A9 9 0 0 1 21 12ZM12 7.5V12.5M12 16H12.01"
+        ),
         "timer" => line!(
             "timer",
             "M9 2H15M12 2V5M18 7L20 5M12 9V13L15 15M20 13A8 8 0 1 1 4 13A8 8 0 1 1 20 13"

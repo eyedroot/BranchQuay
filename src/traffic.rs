@@ -34,7 +34,7 @@ impl Default for Store {
 }
 enum Entry {
     Http(Arc<Mutex<Row>>),
-    Tcp(Value),
+    Connection(Value),
 }
 #[derive(Clone)]
 pub struct Traffic(Arc<Mutex<Store>>, tokio::sync::watch::Sender<u64>);
@@ -125,6 +125,9 @@ struct Row {
     id: u64,
     from: String,
     to: String,
+    request_host: String,
+    request_scheme: &'static str,
+    proxy_error: Option<&'static str>,
     method: String,
     path: String,
     query: Vec<(String, String)>,
@@ -142,7 +145,14 @@ struct Row {
 }
 impl Row {
     fn summary(&self) -> Value {
-        json!({"id":self.id,"from":self.from,"to":self.to,"method":self.method,"path":self.path,"status":self.status,"at":self.at,"duration_ms":self.duration_ms,"request_bytes":self.request.bytes,"response_bytes":self.response.bytes,"complete":self.response.complete})
+        json!({
+            "id":self.id, "request_host":self.request_host, "request_scheme":self.request_scheme,
+            "proxy_error":self.proxy_error, "from":self.from, "to":self.to,
+            "method":self.method, "path":self.path, "status":self.status,
+            "at":self.at, "duration_ms":self.duration_ms,
+            "request_bytes":self.request.bytes, "response_bytes":self.response.bytes,
+            "complete":self.response.complete,
+        })
     }
     fn detail(&self) -> Value {
         let mut v = self.summary();
@@ -300,7 +310,14 @@ impl Traffic {
     pub fn new(changes: tokio::sync::watch::Sender<u64>) -> Self {
         Self(Arc::new(Mutex::new(Store::default())), changes)
     }
-    pub fn begin(&self, from: String, to: String, req: &Request<Incoming>) -> Trace {
+    pub fn begin(
+        &self,
+        from: String,
+        to: String,
+        req: &Request<Incoming>,
+        host: String,
+        https: bool,
+    ) -> Trace {
         let mut store = self.0.lock().unwrap();
         store.next = store.next.wrapping_add(1);
         let id = store.next;
@@ -309,6 +326,9 @@ impl Traffic {
             id,
             from,
             to,
+            request_host: host,
+            request_scheme: if https { "https" } else { "http" },
+            proxy_error: None,
             method: req.method().to_string(),
             path: req.uri().path().chars().take(2048).collect(),
             query: pairs(req.uri().query().unwrap_or("")),
@@ -334,14 +354,31 @@ impl Traffic {
         Trace(row, self.1.clone())
     }
     pub fn connection(&self, conn: crate::sockets::Connection) {
+        self.record_connection(json!({
+            "kind":"tcp", "from":conn.from.id, "to":conn.to.id,
+            "source_name":conn.from.name, "target_name":conn.to.name,
+            "source_project":conn.from.project, "target_project":conn.to.project,
+            "source_ip":conn.source_ip, "target_ip":conn.target_ip,
+            "method":"TCP", "protocol":conn.protocol,
+            "source_port":conn.source_port, "port":conn.port, "state":conn.state,
+        }));
+    }
+    pub fn tls_failure(&self, source: &str, host: String, target: String, port: u16) {
+        self.record_connection(json!({
+            "kind":"tls", "protocol":"TLS", "method":"TLS", "from":source,
+            "to":target, "request_host":host, "proxy_error":"tls_handshake", "port":port,
+        }));
+    }
+    fn record_connection(&self, mut record: Value) {
         let mut store = self.0.lock().unwrap();
         store.next = store.next.wrapping_add(1);
-        let record = json!({"kind":"tcp","id":store.next,"from":conn.from.id,"to":conn.to.id,
-        "source_name":conn.from.name,"target_name":conn.to.name,"source_project":conn.from.project,"target_project":conn.to.project,
-        "source_ip":conn.source_ip,"target_ip":conn.target_ip,"method":"TCP","protocol":conn.protocol,
-        "source_port":conn.source_port,"port":conn.port,"state":conn.state,"complete":true,
-        "at":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()});
-        store.rows.push_front(Entry::Tcp(record));
+        record["id"] = json!(store.next);
+        record["complete"] = Value::Bool(true);
+        record["at"] = json!(SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis());
+        store.rows.push_front(Entry::Connection(record));
         let limit = store.limit;
         store.rows.truncate(limit);
         self.1.send_modify(|n| *n = n.wrapping_add(1));
@@ -371,7 +408,7 @@ impl Traffic {
                         }
                         locked.summary()
                     }
-                    Entry::Tcp(record) => record.clone(),
+                    Entry::Connection(record) => record.clone(),
                 })
                 .collect(),
         )
@@ -387,7 +424,7 @@ impl Traffic {
                     let row = row.lock().unwrap();
                     (row.id == id).then(|| row.detail())
                 }
-                Entry::Tcp(record) => (record["id"] == id).then(|| record.clone()),
+                Entry::Connection(record) => (record["id"] == id).then(|| record.clone()),
             })
     }
     pub fn clear(&self) {
@@ -454,8 +491,15 @@ impl Trace {
             .boxed_unsync(),
         )
     }
+    pub fn proxy_fail(self, kind: &'static str, reason: &str) {
+        self.finish_failure(502, Some(kind), reason);
+    }
     pub fn fail(self, status: u16, reason: &str) {
+        self.finish_failure(status, None, reason);
+    }
+    fn finish_failure(self, status: u16, kind: Option<&'static str>, reason: &str) {
         let mut r = self.0.lock().unwrap();
+        r.proxy_error = kind;
         r.status = Some(status);
         r.error = Some(reason.into());
         r.response.complete = true;
@@ -558,12 +602,15 @@ mod tests {
             let mut store = traffic.0.lock().unwrap();
             for id in 1..=300 {
                 let entry = if id % 2 == 0 {
-                    Entry::Tcp(json!({"id":id,"kind":"tcp"}))
+                    Entry::Connection(json!({"id":id,"kind":"tcp"}))
                 } else {
                     Entry::Http(Arc::new(Mutex::new(Row {
                         id,
                         from: "source".into(),
                         to: "target".into(),
+                        request_host: "target.localhost".into(),
+                        request_scheme: "https",
+                        proxy_error: None,
                         method: "GET".into(),
                         path: "/".into(),
                         query: vec![],

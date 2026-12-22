@@ -9,6 +9,7 @@ struct Edge<'a> {
     latest: Option<&'a Value>,
     events: Vec<u64>,
     http: u64,
+    tls_failures: u64,
     tcp: u64,
     failures: u64,
     duration_sum: u64,
@@ -22,6 +23,7 @@ impl Edge<'_> {
 }
 
 struct Node<'a> {
+    site: Option<&'a Value>,
     title: &'a str,
     subtitle: &'a str,
     symbol: &'static str,
@@ -30,6 +32,10 @@ struct Node<'a> {
 
 fn project_title(project: &Value) -> &str {
     let name = string(project, "name");
+    let group = string(project, "worktree_group");
+    if !group.is_empty() && !group.contains(" / ") {
+        return group;
+    }
     let repository = std::path::Path::new(string(project, "repository_path"))
         .file_name()
         .and_then(|name| name.to_str())
@@ -47,6 +53,7 @@ fn project_title(project: &Value) -> &str {
 struct Graph<'a> {
     nodes: BTreeMap<&'a str, Node<'a>>,
     edges: BTreeMap<(&'a str, &'a str), Edge<'a>>,
+    destinations: BTreeMap<&'a str, &'a Value>,
 }
 
 impl<'a> Graph<'a> {
@@ -66,9 +73,20 @@ impl<'a> Graph<'a> {
             if tcp(e) {
                 edge.tcp += 1;
             } else {
-                edge.http += 1;
+                if super::tls(e) {
+                    edge.tls_failures += 1;
+                } else {
+                    edge.http += 1;
+                }
                 if e["status"].as_u64().is_some_and(|status| status >= 400) {
                     edge.failures += 1;
+                }
+                if !string(e, "request_host").is_empty() {
+                    // History is newest first. Keep the most recent failure visible across retries.
+                    let shown = g.destinations.entry(to).or_insert(e);
+                    if super::Filter::Errors.accepts(e) && !super::Filter::Errors.accepts(shown) {
+                        *shown = e;
+                    }
                 }
                 if e["complete"] == true
                     && let Some(ms) = e["duration_ms"].as_u64()
@@ -84,6 +102,7 @@ impl<'a> Graph<'a> {
                 let protocol = string(e, "protocol");
                 let is_storage = tcp(e) && !source && super::Filter::Database.accepts(e);
                 g.nodes.entry(id).or_insert(Node {
+                    site: None,
                     title: endpoint(e, source, snapshot),
                     subtitle: if source { "" } else { protocol },
                     symbol: if is_storage {
@@ -93,7 +112,7 @@ impl<'a> Graph<'a> {
                     } else {
                         "web"
                     },
-                    running: true,
+                    running: !id.starts_with("unrouted:"),
                 });
             }
         }
@@ -113,12 +132,19 @@ impl<'a> Graph<'a> {
         }
         for pr in projects {
             let id = string(pr, "id");
-            if pr["worker_of"].is_string() || (pr["running"] != true && !active.contains(id)) {
+            if pr["worker_of"].is_string()
+                || (pr["running"] != true
+                    && pr["starting"] != true
+                    && pr["stopping"] != true
+                    && string(pr, "startup_error").is_empty()
+                    && !active.contains(id))
+            {
                 continue;
             }
             g.nodes.insert(
                 id,
                 Node {
+                    site: Some(pr),
                     title: project_title(pr),
                     subtitle: if string(pr, "branch").is_empty() {
                         string(pr, "framework")
@@ -152,6 +178,7 @@ impl<'a> Graph<'a> {
                 continue;
             }
             self.nodes.entry(key.as_str()).or_insert(Node {
+                site: None,
                 title: string(instance, "name"),
                 subtitle: string(instance, "kind"),
                 symbol: "database",
@@ -218,6 +245,7 @@ impl<'a> Graph<'a> {
             let merged = edges.entry((source, target)).or_default();
             merged.events.extend(edge.events);
             merged.http += edge.http;
+            merged.tls_failures += edge.tls_failures;
             merged.tcp += edge.tcp;
             merged.failures += edge.failures;
             merged.duration_sum = merged.duration_sum.saturating_add(edge.duration_sum);
@@ -233,6 +261,7 @@ impl<'a> Graph<'a> {
             let id = string(project, "id");
             if self.edges.keys().any(|(a, b)| *a == id || *b == id) {
                 self.nodes.entry(id).or_insert(Node {
+                    site: Some(project),
                     title: project_title(project),
                     subtitle: string(project, "branch"),
                     symbol: "terminal",
@@ -304,6 +333,16 @@ fn edge_caption(edge: &Edge<'_>, s: &State) -> String {
             caption.push_str(&format!(" · {} {ms} ms", s.tr("avg", "평균", "平均"),));
         }
     }
+    if edge.tls_failures > 0 {
+        if !caption.is_empty() {
+            caption.push_str(" · ");
+        }
+        caption.push_str(&format!(
+            "TLS {} {}",
+            edge.tls_failures,
+            s.tr("failed", "실패", "失敗")
+        ));
+    }
     if edge.tcp > 0 {
         if !caption.is_empty() {
             caption.push_str(" · ");
@@ -356,6 +395,101 @@ fn curve(t: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
+#[derive(Clone, Copy)]
+struct Route {
+    start: [f32; 2],
+    stop: [f32; 2],
+}
+
+impl Route {
+    fn crosses(&self, [left, top, right, bottom]: [f32; 4]) -> bool {
+        let [x, y] = self.start;
+        let [end_x, end_y] = self.stop;
+        let clearance = 5.;
+        if right + clearance < x.min(end_x)
+            || left - clearance > x.max(end_x)
+            || bottom + clearance < y.min(end_y)
+            || top - clearance > y.max(end_y)
+        {
+            return false;
+        }
+        if (x - end_x).abs() < 0.1 {
+            return true;
+        }
+        // The curve is monotone, so the two sides of the rectangle bound the whole segment.
+        let at = |x_pos: f32| y + (end_y - y) * curve(((x_pos - x) / (end_x - x)).clamp(0., 1.));
+        let a = at(left - clearance);
+        let b = at(right + clearance);
+        bottom + clearance > a.min(b) && top - clearance < a.max(b)
+    }
+}
+
+// Leave space for the entire curve beneath the badge, including the moving dot.
+fn place_badge(
+    occupied: &mut Vec<[f32; 4]>,
+    [w, h]: [f32; 2],
+    routes: &[Route],
+    Route { start, stop }: Route,
+    width: f32,
+    below: bool,
+) -> Option<[f32; 2]> {
+    let dx = stop[0] - start[0];
+    let dy = stop[1] - start[1];
+    let half = width * 0.5;
+    let mut reserve = |x: f32, y: f32| {
+        let bounds = [x - half, y - 10., x + half, y + 10.];
+        if bounds[0] < 4.
+            || bounds[1] < 24.
+            || bounds[2] > w - 4.
+            || bounds[3] > h - 4.
+            || occupied.iter().any(|r| {
+                bounds[0] < r[2] + 4.
+                    && bounds[2] > r[0] - 4.
+                    && bounds[1] < r[3] + 4.
+                    && bounds[3] > r[1] - 4.
+            })
+            || routes.iter().any(|route| route.crosses(bounds))
+        {
+            return None;
+        }
+        occupied.push(bounds);
+        Some([x, y])
+    };
+    let signs = if below { [1., -1.] } else { [-1., 1.] };
+    if dx.abs() < width + 6. {
+        for t in [0.5, 0.3, 0.7] {
+            for side in signs {
+                let edge = if side > 0. {
+                    start[0].max(stop[0])
+                } else {
+                    start[0].min(stop[0])
+                };
+                if let Some(point) = reserve(edge + side * (half + 8.), start[1] + t * dy) {
+                    return Some(point);
+                }
+            }
+        }
+        return None;
+    }
+    let span = (half + 5.) / dx.abs();
+    for extra in [0., 24., 48.] {
+        for t in [0.5, 0.3, 0.7, 0.16, 0.84] {
+            if t < span - 0.01 || t > 1.01 - span {
+                continue;
+            }
+            let y1 = start[1] + dy * curve((t - span).max(0.));
+            let y2 = start[1] + dy * curve((t + span).min(1.));
+            for side in signs {
+                let y = if side > 0. { y1.max(y2) } else { y1.min(y2) };
+                if let Some(point) = reserve(start[0] + dx * t, y + side * (17. + extra)) {
+                    return Some(point);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn moving_dot(flight: &super::Flight, start: [f32; 2], delta: [f32; 2], p: Palette) -> El {
     const SIZE: f32 = 9.;
     const PERIOD: f64 = super::FLIGHT.as_secs_f64();
@@ -400,6 +534,23 @@ fn moving_dot(flight: &super::Flight, start: [f32; 2], delta: [f32; 2], p: Palet
         )
 }
 
+fn grid(w: f32, h: f32, pan: [f32; 2], scale: f32, p: Palette) -> El {
+    let step = (32. * scale).max(20.);
+    let color = p.muted.alpha(if p.dark { 0.11 } else { 0.085 });
+    let mut lines = Shape::new();
+    let mut x = (w / 2. + pan[0]).rem_euclid(step);
+    while x < w {
+        lines = lines.line([x, 0.], [x, h], 1., LineCap::Butt, color);
+        x += step;
+    }
+    let mut y = (h / 2. + pan[1]).rem_euclid(step);
+    while y < h {
+        lines = lines.line([0., y], [w, y], 1., LineCap::Butt, color);
+        y += step;
+    }
+    canvas(lines).key("flow-grid").absolute(0., 0.).size(w, h)
+}
+
 pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
     let instances = items(s.services.data(), "instances");
     let instance_keys: Vec<String> = instances
@@ -411,6 +562,9 @@ pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
     graph.resolve_owners(&s.snapshot, instances, &instance_keys);
     let mut stage = el().key("flow-graph").size(w, h).clip_soft(0.).fill(p.bg);
     if graph.nodes.is_empty() {
+        if s.layout.graph_grid {
+            stage = stage.child(grid(w, h, [0., 0.], 1., p));
+        }
         return stage.center().child(
             col()
                 .center()
@@ -449,11 +603,16 @@ pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
     let t = &s.traffic;
     let cols = graph.columns(&s.snapshot);
     let rows = cols.iter().map(Vec::len).max().unwrap_or(1);
-    let x_step = 268.;
-    let y_step = 80.;
+    let show_hosts =
+        !graph.destinations.is_empty() || graph.nodes.values().any(|n| n.site.is_some());
+    let font_extra = s.layout.font_size.saturating_sub(13) as f32;
+    let node_width = if show_hosts { 236. } else { 162. };
+    let node_height = if show_hosts { 72. } else { 53. } + font_extra * 3.;
+    let x_step = node_width + 106.;
+    let y_step = node_height + 27.;
     let lanes = cols.iter().filter(|col| !col.is_empty()).count();
     let lane_span = x_step * lanes.saturating_sub(1) as f32;
-    let fit = ((w - 40.) / (162. + lane_span))
+    let fit = ((w - 40.) / (node_width + lane_span))
         .min((h - 24.) / (y_step * rows as f32))
         .clamp(0.44, 1.08);
     let scale = if t.zoom <= 0. {
@@ -461,7 +620,14 @@ pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
     } else {
         t.zoom.clamp(0.42, 2.2)
     };
-    let (nw, nh) = (162. * scale, 53. * scale);
+    let (nw, nh) = (node_width * scale, node_height * scale);
+    let card_size = |id: &str| {
+        if graph.nodes[id].site.is_some() || graph.destinations.contains_key(id) {
+            [nw, nh]
+        } else {
+            [162. * scale, (53. + font_extra * 2.) * scale]
+        }
+    };
     let lane_x = |index: usize| {
         let slot = cols[..index].iter().filter(|col| !col.is_empty()).count();
         w / 2. + (slot as f32 * x_step - lane_span / 2.) * scale
@@ -469,7 +635,7 @@ pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
     let single_site = (graph.nodes.len() == 1 && h >= nh + 2. * CONTROL_HEIGHT + 30.)
         .then(|| {
             let (&id, node) = graph.nodes.iter().next()?;
-            Some((id, node, crate::projects::lookup(s, id)?))
+            Some((id, node, node.site?))
         })
         .flatten();
     let single_y = if single_site.is_some() {
@@ -477,8 +643,11 @@ pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
     } else {
         h / 2.
     };
-    let xmax = (lane_span * scale + nw - w + 40.).max(0.) * 0.5;
-    let ymax = (rows as f32 * y_step * scale - h + 24.).max(0.) * 0.5;
+    let map_width = lane_span * scale + nw;
+    let map_height = y_step * scale * rows as f32;
+    let show_overview = map_width + 40. > w + 1. || map_height + 24. > h + 1.;
+    let xmax = (lane_span * scale + w) * 0.5 - (nw * 0.5).min(w * 0.25);
+    let ymax = ((rows - 1) as f32 * y_step * scale + h) * 0.5 - (nh * 0.5 + 32.).min(h * 0.35);
     let mut pan = [t.pan[0].clamp(-xmax, xmax), t.pan[1].clamp(-ymax, ymax)];
     if t.follow_selection
         && let Some(id) = t.node()
@@ -493,7 +662,11 @@ pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
             }
         }
     }
+    if s.layout.graph_grid {
+        stage = stage.child(grid(w, h, pan, scale, p));
+    }
     stage = stage
+        .cursor(rune::Cursor::Grab)
         .on_wheel(move |s: &mut State, e, tx: &mut Tx| {
             let current = if s.traffic.zoom <= 0. {
                 fit
@@ -507,7 +680,7 @@ pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
             tx.instant();
             true
         })
-        .on_drag(move |s: &mut State, d: &mut Drag, _: &mut Tx| {
+        .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
             if d.phase == Phase::Down {
                 s.traffic.follow_selection = false;
                 d.data_xy = pan;
@@ -516,6 +689,7 @@ pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
                 (d.data_xy[0] + d.dx).clamp(-xmax, xmax),
                 (d.data_xy[1] + d.dy).clamp(-ymax, ymax),
             ];
+            tx.instant();
         });
     let mut pos = BTreeMap::new();
     for (i, column) in cols.iter().enumerate() {
@@ -550,11 +724,10 @@ pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
                 continue;
             }
             let x = lane_x(i) + pan[0];
-            stage = stage.child(
-                label(title, 10. * scale.clamp(0.7, 1.), p.muted)
-                    .key(format!("lane-{i}"))
-                    .absolute(x - nw / 2., 8.),
-            );
+            stage =
+                stage.child(el().absolute(x - nw / 2., 4.).size(nw, 22.).center().child(
+                    label(title, 10. * scale.clamp(0.7, 1.), p.muted).key(format!("lane-{i}")),
+                ));
         }
     }
     let request_edge = t.selected.and_then(|id| {
@@ -565,11 +738,52 @@ pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
     });
     let mut shape = Shape::new();
     let mut markers = Vec::new();
+    let mut badges = Vec::new();
+    let mut occupied = Vec::with_capacity(pos.len() + 8);
+    occupied.push([6., h - CONTROL_HEIGHT - 12., 241. + font_extra * 5., h]);
+    if show_overview {
+        occupied.push([w - 116., h - 74., w - 10., h - 10.]);
+    }
+    for (&id, &[x, y]) in &pos {
+        let [width, height] = card_size(id);
+        if x + width / 2. > 0. && x - width / 2. < w && y + height / 2. > 0. && y - height / 2. < h
+        {
+            occupied.push([
+                x - width / 2.,
+                y - height / 2.,
+                x + width / 2.,
+                y + height / 2.,
+            ]);
+        }
+    }
     let now = t.motion_time();
     let mut dots = Vec::new();
-    for (&(from, to), edge) in &graph.edges {
-        let a = pos[from];
-        let b = pos[to];
+    let routes: Vec<_> = graph
+        .edges
+        .keys()
+        .map(|&(from, to)| {
+            let a = pos[from];
+            let b = pos[to];
+            let [from_w, from_h] = card_size(from);
+            let [to_w, to_h] = card_size(to);
+            if from == to {
+                return Route {
+                    start: [a[0] + from_w * 0.25, a[1] - from_h / 2.],
+                    stop: [a[0] - from_w * 0.25, a[1] - from_h / 2.],
+                };
+            }
+            let mut start = intersect(a, b, from_w, from_h);
+            let mut stop = intersect(b, a, to_w, to_h);
+            if graph.edges.contains_key(&(to, from)) {
+                let shift = if from < to { -11. } else { 11. };
+                start[1] += shift;
+                stop[1] += shift;
+            }
+            Route { start, stop }
+        })
+        .collect();
+    for ((&(from, to), edge), &route) in graph.edges.iter().zip(&routes) {
+        let Route { start, stop } = route;
         let request_selected = request_edge == Some((from, to));
         let selected = if request_edge.is_some() {
             request_selected
@@ -580,7 +794,7 @@ pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
         let direct = recent.is_some_and(tcp);
         let tone = if recent.is_none() {
             p.muted
-        } else if edge.failures > 0 {
+        } else if edge.failures + edge.tls_failures > 0 {
             p.red
         } else if edge
             .mean_duration_ms()
@@ -612,27 +826,15 @@ pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
         } else {
             tone.alpha(if related { 0.65 } else { 0.16 })
         };
-        let mut start = intersect(a, b, nw, nh);
-        let mut stop = intersect(b, a, nw, nh);
         let mut mid = [(start[0] + stop[0]) / 2., (start[1] + stop[1]) / 2.];
         if from == to {
-            start = [a[0] + nw * 0.25, a[1] - nh / 2.];
-            stop = [a[0] - nw * 0.25, a[1] - nh / 2.];
-            mid = [a[0], start[1] - 15.];
+            mid[1] -= 15.;
             shape = shape.stroke(
                 vec![start, [start[0], mid[1]], [stop[0], mid[1]], stop],
                 1.5,
                 color,
             );
         } else {
-            let shift = if graph.edges.contains_key(&(to, from)) {
-                if from < to { -11. } else { 11. }
-            } else {
-                0.
-            };
-            start[1] += shift;
-            stop[1] += shift;
-            mid[1] += shift;
             let dx = stop[0] - start[0];
             let dy = stop[1] - start[1];
             let distance = dx.hypot(dy).max(0.1);
@@ -703,64 +905,85 @@ pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
             s.select_edge(&source, &target);
         };
         let caption = edge_caption(edge, s);
-        let show_caption = related && (t.has_selection() || t.selected.is_some());
-        let room = ((stop[0] - start[0]).abs() - 10.).max(36.);
-        let badge = if caption.chars().count() as f32 * 6.5 + 14. <= room {
+        let host = recent.map_or("", |e| string(e, "request_host"));
+        let hint = if host.is_empty() {
             caption.clone()
+        } else {
+            format!("{host} · {caption}")
+        };
+        let room = ((stop[0] - start[0]).abs() - 12.).clamp(36., 164.);
+        let text_width = |value: &str| {
+            value
+                .chars()
+                .map(|c| if c.is_ascii() { 6.25 } else { 11. })
+                .sum::<f32>()
+                * (1. + font_extra / 10.5)
+                + 15.
+        };
+        let mut badge = if text_width(&caption) <= room {
+            caption
+        } else if edge.tls_failures > 0 && edge.http == 0 {
+            format!("TLS {}", edge.tls_failures)
         } else if edge.failures > 0 {
             format!(
-                "{} / {} {}",
+                "{}/{} {}",
                 edge.failures,
                 edge.http,
                 s.tr("failed", "실패", "失敗")
             )
-        } else if let Some(ms) = edge.mean_duration_ms()
-            && room >= 82.
-        {
+        } else if let Some(ms) = edge.mean_duration_ms() {
             format!("{} · {ms} ms", edge.http)
-        } else if edge.http > 0 {
-            format!("HTTP {}", edge.http)
         } else {
-            caption.clone()
+            caption
         };
-        let badge_w = (badge.chars().count() as f32 * 6.5 + 14.).min(room);
-        let badge = if badge_w < 65. && edge.latest.is_some() {
-            edge.events.len().to_string()
-        } else {
-            badge
-        };
-        if show_caption && from != to && recent.is_some() {
-            markers.push(
-                el().key(format!("edge-line-{from}-{to}"))
-                    .absolute(mid[0] - badge_w / 2., mid[1] - 10.)
-                    .size(badge_w, 20.)
-                    .help(caption.clone())
-                    .on_press(select.clone()),
-            );
-            let dx = (stop[0] - start[0]).abs();
-            let dy = stop[1] - start[1];
-            if dx < badge_w {
-                mid[0] += (dx + badge_w) * 0.5 + 7.;
+        if text_width(&badge) > room && recent.is_some() {
+            badge = if edge.failures > 0 {
+                format!("{}/{}", edge.failures, edge.http)
             } else {
-                // Clear the curve at the outer edge of the badge, including the moving dot.
-                let t = ((badge_w * 0.5 + 5.) / dx + 0.5).min(1.);
-                let offset = 17. + dy.abs() * (curve(t) - 0.5);
-                let below = if graph.edges.contains_key(&(to, from)) {
-                    from > to
-                } else {
-                    dy > 0.
-                };
-                let below = mid[1] < offset + 20. || (below && mid[1] + offset < h - 10.);
-                mid[1] += if below { offset } else { -offset };
+                edge.events.len().to_string()
+            };
+        }
+        let mut badge_w = text_width(&badge).clamp(27., room);
+        let mut show_caption = related && (t.has_selection() || t.selected.is_some());
+        if show_caption {
+            let below = if graph.edges.contains_key(&(to, from)) {
+                from > to
+            } else if t.node() == Some(from) {
+                stop[1] > start[1]
+            } else {
+                start[1] > stop[1]
+            };
+            let mut position = place_badge(&mut occupied, [w, h], &routes, route, badge_w, below);
+            if position.is_none() && badge_w > 48. && recent.is_some() {
+                badge = edge.events.len().to_string();
+                badge_w = text_width(&badge).max(27.);
+                position = place_badge(&mut occupied, [w, h], &routes, route, badge_w, below);
+            }
+            if let Some(point) = position {
+                markers.push(
+                    el().key(format!("edge-line-{from}-{to}"))
+                        .absolute(mid[0] - badge_w / 2., mid[1] - 10.)
+                        .size(badge_w, 20.)
+                        .help(hint.clone())
+                        .on_press(select.clone()),
+                );
+                mid = point;
+            } else {
+                show_caption = false;
             }
         }
-        markers.push(
+        let layer = if show_caption {
+            &mut badges
+        } else {
+            &mut markers
+        };
+        layer.push(
             control_row()
                 .key(format!("edge-{from}-{to}"))
                 .role("button")
                 .focusable(true)
                 .label(format!(
-                    "{} → {} · {caption}",
+                    "{} → {} · {hint}",
                     graph.nodes[from].title, graph.nodes[to].title
                 ))
                 .absolute(mid[0] - badge_w * 0.5, mid[1] - 10.)
@@ -773,22 +996,36 @@ pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
                 })
                 .border(if show_caption { 1. } else { 0. }, color)
                 .center()
-                .help(caption.clone())
+                .help(hint)
                 .hover(tone.alpha(0.12))
                 .on_press(select)
                 .child(if show_caption {
-                    label(badge, 10.5, if edge.failures > 0 { p.red } else { p.ink })
-                        .key(format!("edge-label-{from}-{to}"))
+                    label(
+                        badge,
+                        10.5,
+                        if edge.failures + edge.tls_failures > 0 {
+                            p.red
+                        } else {
+                            p.ink
+                        },
+                    )
+                    .key(format!("edge-label-{from}-{to}"))
                 } else {
                     el()
                 }),
         );
     }
     stage = stage.child(canvas(shape).key("connections").absolute(0., 0.).size(w, h));
-    for marker in markers.into_iter().chain(dots) {
+    for marker in markers.into_iter().chain(dots).chain(badges) {
         stage = stage.child(marker);
     }
+    let selected_request = t.selected.and_then(|id| {
+        items(&s.snapshot, "events")
+            .iter()
+            .find(|e| e["id"] == id && !string(e, "request_host").is_empty())
+    });
     for (&id, node) in &graph.nodes {
+        let [nw, nh] = card_size(id);
         let [x, y] = pos[id];
         if x + nw * 0.5 < 0. || x - nw * 0.5 > w || y + nh * 0.5 < 0. || y - nh * 0.5 > h {
             continue;
@@ -800,7 +1037,29 @@ pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
         } else {
             matches!(&t.selection,Selection::Node(active) if active==id)
         };
+        let destination = selected_request
+            .filter(|e| e["to"] == id)
+            .or_else(|| graph.destinations.get(id).copied());
+        let phase = node
+            .site
+            .and_then(|site| crate::projects::startup_status(s, p, site));
+        let route_source = node
+            .site
+            .and_then(|site| site["route_source_id"].as_str())
+            .and_then(|id| crate::projects::lookup(s, id));
+        let host = destination.map_or_else(
+            || {
+                route_source
+                    .or(node.site)
+                    .map_or("", crate::projects::site_authority)
+            },
+            |e| string(e, "request_host"),
+        );
+        let failure = destination.filter(|e| super::Filter::Errors.accepts(e));
         let title = match id {
+            _ if id.starts_with("unrouted:") => {
+                s.tr("Unregistered site", "미등록 사이트", "未登録のサイト")
+            }
             "Browser" => s.tr("Browser", "브라우저", "ブラウザ"),
             "Client" => s.tr("Client", "클라이언트", "クライアント"),
             _ => node.title,
@@ -825,63 +1084,155 @@ pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
                 Selection::Edge(from, to) => from == id || to == id,
             }
         };
-        let opacity = if related { 1. } else { 0.35 };
+        let opacity = if related || phase.is_some() { 1. } else { 0.35 };
         let color = if node.symbol == "database" {
             p.green
         } else {
             p.accent
         };
         let f = scale.clamp(0.70, 1.3);
-        let mut labels =
-            col()
-                .min_w(0.)
-                .grow(1.)
-                .gap(2.)
-                .child(bold(title, 13. * f, p.ink.alpha(opacity)));
-        if !node.subtitle.is_empty() {
-            labels = labels.child(label(node.subtitle, 11. * f, p.muted.alpha(opacity)));
+        let mut labels = col()
+            .min_w(0.)
+            .grow(1.)
+            .gap(2.)
+            .child(bold(title, 13. * f, p.ink.alpha(opacity)).truncate_middle());
+        let show_branch = scale >= 0.66 && !node.subtitle.is_empty();
+        if show_branch {
+            labels = labels
+                .child(label(node.subtitle, 11. * f, p.muted.alpha(opacity)).truncate_middle());
         }
-        let mut card = control_row()
+        let mut hint = title.to_owned();
+        for value in [node.subtitle, host] {
+            if !value.is_empty() && value != title {
+                hint.push_str(" · ");
+                hint.push_str(value);
+            }
+        }
+        if let Some(event) = failure {
+            hint.push_str(" · ");
+            if let Some(code) = event["status"].as_u64() {
+                hint.push_str(&code.to_string());
+            }
+            if let Some(reason) = super::failure_stage(s, event)
+                && reason != title
+            {
+                if !super::tls(event) {
+                    hint.push(' ');
+                }
+                hint.push_str(reason);
+            }
+        }
+        let mut header = control_row().w_full().gap(7. * f);
+        if scale > 0.6 {
+            let size = 19. * f;
+            let logo = if let Some(site) = node.site {
+                crate::technology::project(site, size, p.dark, opacity)
+            } else {
+                crate::technology::logo(node.subtitle, size, p.dark, opacity)
+            };
+            header =
+                header.child(logo.unwrap_or_else(|| icon(node.symbol, size, color.alpha(opacity))));
+        }
+        header = header.child(labels);
+        if let Some((status, color)) = phase {
+            hint.push_str(" · ");
+            hint.push_str(status);
+            header = header.child(
+                control_row()
+                    .key(format!("phase-{id}"))
+                    .px(5. * f)
+                    .h(18. * f + font_extra)
+                    .radius(5.)
+                    .fill(color.alpha(0.12))
+                    .child(bold(status, 10.5 * f, color).key(format!("node-status-{id}"))),
+            );
+        } else if let Some(event) = failure {
+            let status = if super::tls(event) {
+                "TLS".to_owned()
+            } else {
+                event["status"].to_string()
+            };
+            header = header.child(
+                control_row()
+                    .key(format!("failure-badge-{id}"))
+                    .center()
+                    .px(5. * f)
+                    .h(18. * f + font_extra)
+                    .radius(5.)
+                    .fill(p.red.alpha(0.1 * opacity))
+                    .child(
+                        bold(status, 10.5 * f, p.red.alpha(opacity)).key(format!("failure-{id}")),
+                    ),
+            );
+        } else if route_source.is_some() {
+            hint.push_str(s.tr(
+                " · Receiving worktree",
+                " · 수신 워크트리",
+                " · 受信ワークツリー",
+            ));
+            header = header.child(
+                icon("branch", 13. * f, p.accent.alpha(opacity)).key(format!("receiving-{id}")),
+            );
+        }
+        if phase.is_none() && !id.starts_with("unrouted:") {
+            header = header.child(
+                el().key(format!("state-dot-{id}"))
+                    .size(6., 6.)
+                    .radius(3.)
+                    .fill(if node.running {
+                        p.green.alpha(opacity)
+                    } else {
+                        p.muted.alpha(0.45 * opacity)
+                    }),
+            );
+        }
+        let mut card = col()
+            .justify_center()
             .key(format!("node-{id}"))
             .role("button")
-            .label(title.to_owned())
+            .label(hint.clone())
+            .help(hint)
             .focusable(true)
             .absolute(x - nw / 2., y - nh / 2.)
             .size(nw, nh)
             .px(10. * f)
-            .gap(7. * f)
+            .gap(5. * f)
             .radius(11. * f)
             .fill(if selected { p.soft } else { p.card })
             .hover(p.hover)
             .border(
                 if selected { 1.6 } else { 1. },
-                if selected { p.accent } else { p.line },
+                if selected {
+                    p.accent
+                } else if failure.is_some() {
+                    p.red.alpha(0.56 * opacity)
+                } else {
+                    p.line
+                },
             )
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 tx.instant();
                 s.select_node(&key);
-            });
-        if scale > 0.6 {
-            let size = 19. * f;
-            let logo = if let Some(site) = crate::projects::lookup(s, id) {
-                crate::technology::project(site, size, p.dark, opacity)
+            })
+            .child(header);
+        if !host.is_empty() {
+            let ink = if failure.is_some() {
+                p.red
+            } else if route_source.is_some() {
+                p.accent
             } else {
-                crate::technology::logo(node.subtitle, size, p.dark, opacity)
+                p.muted
             };
-            card =
-                card.child(logo.unwrap_or_else(|| icon(node.symbol, size, color.alpha(opacity))));
+            card = card.child(
+                label(host, 11. * f, ink.alpha(opacity))
+                    .key(format!("destination-{id}"))
+                    .w_full()
+                    .truncate_middle(),
+            );
         }
-        stage = stage.child(card.child(labels).child(el().size(6., 6.).radius(3.).fill(
-            if node.running {
-                p.green
-            } else {
-                p.muted.alpha(0.45)
-            },
-        )));
+        stage = stage.child(card);
     }
-    if xmax >= 0.5 || ymax >= 0.5 {
-        let map_width = lane_span * scale + nw;
-        let map_height = (y_step * scale * rows as f32).max(1.);
+    if show_overview {
         let mut overview = el()
             .key("flow-overview")
             .absolute(w - 116., h - 74.)
@@ -900,11 +1251,14 @@ pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
                 ];
                 tx.instant();
             });
-        let view_width = (w / map_width * 92.).clamp(3., 92.);
-        let view_height = (h / map_height * 50.).clamp(3., 50.);
-        let view_x = (51. - pan[0] / map_width * 92. - view_width / 2.).clamp(5., 97. - view_width);
-        let view_y =
-            (30. - pan[1] / map_height * 50. - view_height / 2.).clamp(5., 55. - view_height);
+        let visible = |extent: f32, content: f32, offset: f32, pixels: f32| {
+            let start = (0.5 - (extent / 2. + offset) / content).max(0.);
+            let end = (0.5 + (extent / 2. - offset) / content).min(1.);
+            let length = ((end - start) * pixels).clamp(3., pixels);
+            (5. + (start * pixels).min(pixels - length), length)
+        };
+        let (view_x, view_width) = visible(w, map_width, pan[0], 92.);
+        let (view_y, view_height) = visible(h, map_height, pan[1], 50.);
         overview = overview.child(
             el().key("flow-viewport")
                 .absolute(view_x, view_y)
@@ -935,7 +1289,7 @@ pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
         let url = string(site, "url").to_owned();
         let mut actions = control_row()
             .key("flow-single-actions")
-            .absolute(0., single_y + nh / 2. + 10.)
+            .absolute(pan[0], single_y + pan[1] + nh / 2. + 10.)
             .size(w, CONTROL_HEIGHT)
             .center()
             .gap(5.);
@@ -1022,6 +1376,38 @@ pub(super) fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn managed_project_cards_are_identified_without_incoming_http() {
+        let snapshot = json!({"projects":[
+        {"id":"caller", "name":"Caller", "domain":"caller.localhost"},
+        {"id":"target", "name":"Target", "domain":"target.localhost"}],
+        "events":[
+            {"id":1,"from":"caller","to":"db","kind":"tcp","protocol":"PostgreSQL"},
+            {"id":2,"from":"Browser","to":"target","status":200,"request_host":"target.localhost"}
+        ]});
+        let graph = Graph::from(&snapshot);
+        assert!(!graph.destinations.contains_key("caller"));
+        assert!(graph.nodes["caller"].site.is_some());
+        assert!(graph.nodes["target"].site.is_some());
+        assert!(graph.nodes["Browser"].site.is_none());
+        assert!(graph.nodes["db"].site.is_none());
+    }
+
+    #[test]
+    fn destinations_keep_the_latest_failure_and_identify_unregistered_hosts() {
+        let snapshot = json!({"events":[
+            {"id":4,"from":"Browser","to":"a","status":200,"request_host":"new.localhost"},
+            {"id":3,"from":"Client","to":"a","status":502,"request_host":"prior.localhost"},
+            {"id":2,"from":"Client","to":"a","status":404,"request_host":"old.localhost"},
+            {"id":1,"from":"Browser","to":"unrouted:lost.localhost","status":502,"request_host":"lost.localhost"}
+        ]});
+        let graph = Graph::from(&snapshot);
+        assert_eq!(graph.destinations["a"]["id"], 3);
+        let missing = &graph.nodes["unrouted:lost.localhost"];
+        assert_eq!(missing.title, "lost.localhost");
+        assert!(!missing.running);
+    }
+
     #[test]
     fn graph_retains_event_ids_and_unobserved_dependencies() {
         let snapshot = json!({"projects":[

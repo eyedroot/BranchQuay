@@ -95,8 +95,35 @@ with tempfile.TemporaryDirectory() as temp:
         projects = {p["name"]: p for p in state()["projects"]}
         cli("trust", projects["target"]["id"])
         send()
+        def failed(host):
+            conn = http.client.HTTPConnection("127.0.0.1", port + 1, timeout=10)
+            conn.request("GET", "/missing", headers={"Host": host})
+            response = conn.getresponse()
+            response.read()
+            conn.close()
+            assert response.status == 502
+
+        failed(f"source.localhost:{port + 1}")
+        error = state()["events"][0]
+        assert error["to"] == projects["source"]["id"]
+        assert error["proxy_error"] == "start_failed" and error["complete"]
+        for domain in ("missing-a.localhost", "missing-b.localhost"):
+            failed(f"{domain}:{port + 1}")
+            error = state()["events"][0]
+            assert error["request_host"] == f"{domain}:{port + 1}"
+            assert error["to"] == f"unrouted:{domain}:{port + 1}"
+            assert error["proxy_error"] == "unknown_site" and error["complete"]
+            detail = api("GET", "/api/traffic/" + str(error["id"]))
+            assert detail["request_body"] is None and detail["request_host"] == error["request_host"]
+        before = len(state()["events"])
+        for invalid in ("bad@example.test", "invalid.localhost:abc", "invalid.localhost:22:44"):
+            failed(invalid)
+            assert len(state()["events"]) == before
+        send()
         print("Baseline proxy forwarded POST body, query and response")
         event = state()["events"][0]
+        assert event["request_host"] == f"target.localhost:{port + 1}"
+        assert event["request_scheme"] == "http"
         assert event["method"] == "POST"
         assert event["path"] == "/echo"
         assert event["from"] == projects["source"]["id"]

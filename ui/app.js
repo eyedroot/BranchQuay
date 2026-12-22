@@ -11,6 +11,15 @@ const words = {
     starting: "Starting…",
     stopping: "Stopping…",
     startupError: "Startup error",
+    routeTitle: "Receiving worktree",
+    routeReset: "Reset",
+    routeApply: "Switch",
+    routeOriginal: "Original",
+    routeReview: "Review required",
+    routeMissing: "Receiver unavailable",
+    routeTrust: "Review and trust both worktrees first.",
+    routeConfirm: "Switch all requests for this domain? If the current site is running, it stops after the replacement is ready. The new target keeps its own .env and service connections.",
+    routeVisit: "Show receiving worktree",
     changeRuntime: "Change runtime and reset project trust?",
     image: "Base image",
     buildAssets: "Install locked dependencies and build assets in Docker",
@@ -69,6 +78,15 @@ const words = {
     starting: "시작 중…",
     stopping: "종료 중…",
     startupError: "시작 오류",
+    routeTitle: "수신 워크트리",
+    routeReset: "원래대로",
+    routeApply: "전환",
+    routeOriginal: "기본",
+    routeReview: "검토 필요",
+    routeMissing: "수신 대상 없음",
+    routeTrust: "먼저 두 워크트리의 실행 설정을 검토하고 신뢰해 주세요.",
+    routeConfirm: "이 도메인의 모든 요청을 전환할까요? 새 대상이 준비되면 실행 중인 기존 사이트를 중지합니다. 대상 워크트리의 .env와 서비스 연결 설정을 그대로 사용합니다.",
+    routeVisit: "수신 워크트리 보기",
     changeRuntime: "실행 방식을 변경하고 프로젝트 신뢰를 해제할까요?",
     image: "기본 이미지",
     buildAssets: "Docker에서 잠금 파일에 맞춰 의존성 설치 후 빌드",
@@ -125,6 +143,15 @@ const words = {
     starting: "起動中…",
     stopping: "停止中…",
     startupError: "起動エラー",
+    routeTitle: "受信ワークツリー",
+    routeReset: "元に戻す",
+    routeApply: "切替",
+    routeOriginal: "既定",
+    routeReview: "要確認",
+    routeMissing: "受信先なし",
+    routeTrust: "両方のワークツリーを確認して信頼してください。",
+    routeConfirm: "このドメインの全リクエストを転送しますか？転送先の準備ができたら現在のサイトを停止します。転送先の .env と接続設定はそのまま使用します。",
+    routeVisit: "受信ワークツリーを表示",
     changeRuntime: "実行方式を変更してプロジェクトの信頼を解除しますか？",
     image: "ベースイメージ",
     buildAssets: "Docker で依存関係をインストールしてビルド",
@@ -283,7 +310,7 @@ async function api(path, body, signal) {
         };
   const r = await fetch(path, { ...options, signal });
   const d = await r.json();
-  if (!r.ok || d.error) throw Error(d.error || r.statusText);
+  if (!r.ok) throw Error(d.error || r.statusText);
   return d;
 }
 function notice(e) {
@@ -386,7 +413,7 @@ function render() {
       `${p.name} ${p.path} ${p.framework} ${p.branch}`
         .toLowerCase()
         .includes(q) &&
-      (f === "all" || (f === "running") === !!p.running),
+      (f === "all" || (f === "running") === !!(p.running || p.starting || p.stopping)),
   );
   const current = filtered.find((p) => p.id === selected);
   if (selected && !current) closeDetail();
@@ -422,6 +449,7 @@ function render() {
       p.running,
       p.starting,
       p.stopping,
+      p.startup_error,
       p.branch,
       p.runtime,
       lang,
@@ -462,8 +490,8 @@ function render() {
         info,
         el(
           "span",
-          p.starting ? t("starting") : p.stopping ? t("stopping") : p.running ? t("runningOption") : t("stopped"),
-          `badge ${p.running ? "on" : ""}`,
+          p.starting ? t("starting") : p.stopping ? t("stopping") : p.startup_error ? t("startupError") : p.running ? t("runningOption") : t("stopped"),
+          `badge ${p.starting || p.stopping ? "pending" : p.startup_error ? "failed" : p.running ? "on" : ""}`,
         ),
       );
       row.append(icon("chevron"));
@@ -506,8 +534,76 @@ function runtimeTitle(runtime) {
     compose: "Docker Compose",
   }[runtime] || runtime;
 }
-function detailKey({ requests, ...project }) {
-  return JSON.stringify(project);
+function openProject(id) {
+  $("#search").value = "";
+  $("#filter").value = "all";
+  navigate("projects");
+  detail(id);
+}
+function routeOptions(site) {
+  const project = (id) => state.projects.find((p) => p.id === id);
+  const owner = project(site.route_source_id) || site;
+  const receiver = owner.route_unavailable ? null : project(owner.route_target_id) || owner;
+  const candidates = (owner.route_candidates || []).map(project).filter(Boolean);
+  return { owner, receiver, candidates };
+}
+function detailKey({ requests, seconds_left, ...project }) {
+  const { owner, candidates } = routeOptions(project);
+  return JSON.stringify([project, owner.route_target_id,
+    [owner, ...candidates].map(p => [p.id, p.branch, p.trusted, p.running])]);
+}
+function worktreePicker({ owner, receiver, candidates }) {
+  const name = p => p.branch || p.name;
+  const box = el("section", undefined, "worktree-route");
+  const heading = el("div");
+  heading.append(el("strong", t("routeTitle")));
+  const current = owner.route_target_id || owner.id;
+  const select = el("select");
+  select.id = "worktree-route";
+  select.setAttribute("aria-label", t("routeTitle"));
+  if (!receiver) {
+    const missing = el("option", t("routeMissing"));
+    missing.value = current;
+    missing.disabled = missing.selected = true;
+    select.append(missing);
+  }
+  for (const p of [owner, ...candidates]) {
+    const label = [name(p), p === owner && t("routeOriginal"), !p.trusted && t("routeReview")];
+    const option = el("option", label.filter(Boolean).join(" · "));
+    option.value = p.id;
+    option.selected = p.id === current;
+    select.append(option);
+  }
+  const apply = el("button", t("routeApply"), "primary");
+  apply.id = "route-apply";
+  apply.disabled = true;
+  select.onchange = () => { apply.disabled = select.value === current; };
+  async function change(id) {
+    const target = [owner, ...candidates].find(p => p.id === id);
+    if (!target || id === current) return;
+    if (!owner.trusted || !target.trusted) {
+      window.alert(t("routeTrust"));
+      openProject(!owner.trusted ? owner.id : target.id);
+      return;
+    }
+    const before = receiver ? name(receiver) : t("routeMissing");
+    if (!window.confirm([t("routeConfirm"), "", owner.domain, before + " → " + name(target)].join("\n"))) return;
+    select.disabled = apply.disabled = true;
+    await action("worktree-route", { id: owner.id, target: id === owner.id ? null : id, previous: current });
+    select.disabled = false;
+    apply.disabled = select.value === current;
+  }
+  apply.onclick = () => change(select.value);
+  if (current !== owner.id) {
+    const reset = el("button", t("routeReset"), "small");
+    reset.id = "route-reset";
+    reset.onclick = () => change(owner.id);
+    heading.append(reset);
+  }
+  const controls = el("div");
+  controls.append(select, apply);
+  box.append(heading, el("p", new URL(owner.url).host), controls);
+  return box;
 }
 function detail(id) {
   selected = id;
@@ -538,6 +634,9 @@ function detail(id) {
     grid.append(cell);
   }
   root.append(grid);
+  const route = routeOptions(p);
+  if (route.candidates.length || route.owner.route_target_id)
+    root.prepend(worktreePicker(route));
   if (p.runtime_options?.length && !p.running && !p.starting && !p.stopping) {
     const label = el("label", t("runtime") + " ");
     const select = el("select");
@@ -570,11 +669,13 @@ function detail(id) {
   const actions = el("div", undefined, "actions");
   const run = el(
     "button",
-    p.stopping ? t("stopping") : p.starting ? t("starting") : p.running ? t("stop") : p.trusted ? t("start") : t("trust"),
+    p.route_target_id && p.trusted ? t("routeVisit") :
+      p.stopping ? t("stopping") : p.starting ? t("starting") : p.running ? t("stop") : p.trusted ? t("start") : t("trust"),
     "primary",
   );
-  run.disabled = p.starting || p.stopping || false;
+  run.disabled = !!(p.starting || p.stopping || (p.trusted && p.route_unavailable));
   run.onclick = async () => {
+    if (p.trusted && p.route_target_id) return openProject(p.route_target_id);
     if (!p.running && !p.trusted) {
       const review = [
         t("confirm"), "",
@@ -588,7 +689,7 @@ function detail(id) {
         t("dependencies") + " · " + ((p.depends_on || []).join(", ") || "—"),
       ];
       if (!window.confirm(review.join("\n"))) return;
-      if (!(await action("trust", { id }))) return;
+      if (!(await action("trust", { id })) || p.route_target_id) return;
     }
     await action(p.running ? "stop" : "start", { id });
   };

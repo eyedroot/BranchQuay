@@ -5,11 +5,13 @@ import json
 import os
 import plistlib
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 APP = Path(
     sys.argv[1] if len(sys.argv) > 1 else "target/debug/BranchQuay.app"
@@ -50,14 +52,23 @@ def check_ports(first=PORT):
             sock.listen()
 
 
+def site_address(project, admin_port):
+    url = urlsplit(project["url"])
+    assert url.scheme == "https" and url.hostname == project["domain"]
+    assert url.port == admin_port + 1 or (admin_port == 47831 and url.port is None)
+    return url
+
+
 def start_managed_process(folder, request):
     folder.mkdir()
     (folder / "worker.py").write_text(
         """import os
 import signal
 import socket
+import ssl
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 def finish(*_):
     time.sleep(0.2)
@@ -146,6 +157,19 @@ def exercise():
             check_mcp(config, project)
             api("trust", {"id": project["id"]})
             assert api("state")["projects"][0]["trusted"]
+            url = site_address(project, PORT)
+            site_port = url.port or 443
+            context = ssl.create_default_context(cafile=str(config / "ca.pem"))
+            client = http.client.HTTPSConnection(
+                "localhost", site_port, timeout=10, context=context
+            )
+            try:
+                client.request("GET", "/", headers={"Host": url.netloc})
+                response = client.getresponse()
+                assert response.status == 200 and response.read() == b"BranchQuay"
+            finally:
+                client.close()
+            api("stop", {"id": project["id"]})
             api("capture", {"enabled": True})
             assert api("state")["capture"]
             api("remove", {"path": str(root)})
@@ -178,7 +202,7 @@ def exercise():
         bounds = saved["window"]
         points = [round(p / bounds["scale"]) for p in bounds["content_size"]]
         assert points == window["content_size"], (points, "Window size did not restore")
-        for port in [PORT, PORT + 1]:
+        for port in [PORT, site_port]:
             with socket.socket() as sock:
                 assert sock.connect_ex(("127.0.0.1", port)) != 0
         print(

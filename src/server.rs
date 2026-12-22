@@ -192,16 +192,60 @@ async fn admin(req: Request<Incoming>, s: Shared, port: u16) -> Result<Reply> {
     let result = tokio::task::spawn_blocking(move || dispatch(&s, &op, input)).await??;
     Ok(reply(200, "application/json", result.to_string()))
 }
-async fn proxy(mut req: Request<Incoming>, s: Shared, port: u16) -> Result<Reply> {
-    let host = req
-        .headers()
-        .get("host")
-        .context("Missing host")?
-        .to_str()?
-        .split(':')
-        .next()
-        .unwrap()
-        .to_ascii_lowercase();
+fn effective_port(uri: &hyper::Uri) -> Option<u16> {
+    uri.port_u16().or_else(|| match uri.scheme_str() {
+        Some("https") => Some(443),
+        Some("http") => Some(80),
+        _ => None,
+    })
+}
+
+fn request_authority(headers: &hyper::HeaderMap) -> Result<String> {
+    let authority = headers.get("host").context("Missing host")?.to_str()?;
+    ensure!(
+        authority.len() <= 253
+            && !authority.is_empty()
+            && authority
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b':')),
+        "Invalid host"
+    );
+    if let Some((_, port)) = authority.split_once(':') {
+        ensure!(
+            !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|p| p > 0),
+            "Invalid host port"
+        );
+    }
+    let parsed: hyper::http::uri::Authority = authority.parse()?;
+    ensure!(
+        !parsed.host().is_empty()
+            && !parsed.host().starts_with('.')
+            && !parsed.host().ends_with('.'),
+        "Invalid host"
+    );
+    Ok(authority.to_ascii_lowercase())
+}
+
+async fn proxy(
+    mut req: Request<Incoming>,
+    s: Shared,
+    port: u16,
+    admin_port: u16,
+    relay: Option<(String, String)>,
+) -> Result<Reply> {
+    let request_host = request_authority(req.headers())?;
+    let host = request_host
+        .split_once(':')
+        .map_or(request_host.as_str(), |(domain, _)| domain)
+        .to_owned();
+    let mismatched_host = relay.as_ref().is_some_and(|(_, sni)| {
+        &host != sni
+            || !(request_host == host
+                || request_host == format!("{host}:{port}")
+                || request_host == format!("{host}:443"))
+    });
     let explicit = req
         .headers_mut()
         .remove("x-branchquay-source")
@@ -214,74 +258,134 @@ async fn proxy(mut req: Request<Incoming>, s: Shared, port: u16) -> Result<Reply
             .ok()?
             .parse::<hyper::Uri>()
             .ok()?;
-        if uri.port_u16() != Some(port) {
+        if effective_port(&uri) != Some(port) {
             return None;
         }
         Some(uri.host()?.to_ascii_lowercase())
     });
     let browser = req.headers().contains_key("sec-fetch-mode");
     let document = crate::openapi::candidate(&req);
-    let (id, from, traffic, document) = with(s.clone(), move |st| {
+    let (route, from, traffic, document, https) = with(s.clone(), move |st| {
         let project = st
             .projects
             .iter()
-            .find(|p| p.worker_of.is_none() && p.domain == host)
-            .context("Unknown site")?;
-        let id = project.id.clone();
-        let document = document.then(|| format!("{}:{port}", project.domain));
+            .find(|p| p.worker_of.is_none() && p.domain == host);
+        let route = project.map(|p| {
+            (
+                p.id.clone(),
+                st.receiver(&p.id).to_owned(),
+                !p.route_candidates.is_empty(),
+            )
+        });
+        let document = project.and_then(|p| {
+            document.then(|| crate::site_address::authority(&p.domain, port, st.tls.is_some()))
+        });
+        let https = st.tls.is_some();
         let source = st
             .projects
             .iter()
             .find(|p| explicit.as_ref() == Some(&p.id))
+            .map(|p| p.id.clone())
             .or_else(|| {
-                st.projects.iter().find(|p| {
-                    p.worker_of.is_none() && origin.as_ref() == Some(&p.domain) && p.id != id
-                })
+                let source = st
+                    .projects
+                    .iter()
+                    .find(|p| p.worker_of.is_none() && origin.as_ref() == Some(&p.domain))?;
+                let receiver = st.receiver(&source.id);
+                (route.as_ref().is_none_or(|(_, id, _)| id != receiver))
+                    .then(|| receiver.to_owned())
             });
-        let from = source.map(|p| p.id.clone()).unwrap_or_else(|| {
-            if browser {
-                "Browser".into()
-            } else {
-                "Client".into()
-            }
-        });
-        *st.hits.entry(id.clone()).or_default() += 1;
-        Ok((id, from, st.traffic.clone(), document))
+        let from = if let Some((source, _)) = relay {
+            let caller = st.project(&source)?;
+            ensure!(
+                caller.local_https && st.trusted(&caller) && st.manager.port(&source).is_some(),
+                "Inactive source"
+            );
+            st.used.insert(source.clone(), std::time::Instant::now());
+            source
+        } else {
+            source.unwrap_or_else(|| {
+                if browser {
+                    "Browser".into()
+                } else {
+                    "Client".into()
+                }
+            })
+        };
+        if let Some((_, id, _)) = &route {
+            *st.hits.entry(id.clone()).or_default() += 1;
+        }
+        Ok((route, from, st.traffic.clone(), document, https))
     })
     .await?;
-    let trace = traffic.begin(from, id.clone(), &req);
+    let Some((owner, id, switchable)) = route else {
+        let target = format!("unrouted:{request_host}");
+        traffic
+            .begin(from, target, &req, request_host, https)
+            .proxy_fail("unknown_site", "Unknown site");
+        anyhow::bail!("Unknown site");
+    };
+    let trace = traffic.begin(from, id.clone(), &req, request_host, https);
+    if mismatched_host {
+        trace.proxy_fail(
+            "tls_name_mismatch",
+            "Container request does not match the TLS destination",
+        );
+        anyhow::bail!("Container TLS host mismatch");
+    }
+    let revalidate =
+        switchable && matches!(*req.method(), hyper::Method::GET | hyper::Method::HEAD);
+    let switched_read = revalidate && owner != id;
     let upstream = tokio::task::spawn_blocking(move || {
-        let tls = {
+        {
             let st = s.lock().unwrap();
             let p = st.project(&id)?;
             ensure!(p.runtime != "external" || p.port != 0, "No local port");
-            st.tls.is_some()
-        };
-        let target = start(&s, &id)?;
+        }
+        let target = start_receiver(&s, &owner, &id)?;
         ensure!(
-            target != port && target != port - 1 && target > 0,
+            target != port && target != admin_port && target > 0,
             "Invalid upstream port"
         );
-        Ok((target, tls))
+        Ok(target)
     })
     .await?;
-    let (target, tls) = match upstream {
-        Ok(values) => values,
+    let target = match upstream {
+        Ok(target) => target,
         Err(error) => {
-            trace.fail(502, "Service could not start");
+            trace.proxy_fail("start_failed", "Service could not start");
             return Err(error);
         }
     };
     if document.is_some() {
         crate::openapi::prepare(req.headers_mut());
+    } else if switched_read {
+        // Two checkouts can share modification times or ETags while serving different files.
+        req.headers_mut().remove(hyper::header::IF_NONE_MATCH);
+        req.headers_mut().remove(hyper::header::IF_MODIFIED_SINCE);
     }
-    match forward(req, target, tls, &trace).await {
-        Ok(response) => match document {
-            Some(authority) => crate::openapi::respond(response, trace, &authority, tls).await,
-            None => Ok(trace.response(response)),
-        },
+    match forward(req, target, https, &trace).await {
+        Ok(mut response) => {
+            if revalidate {
+                // Even before the first switch, the browser must check which checkout is current.
+                response.headers_mut().append(
+                    hyper::header::CACHE_CONTROL,
+                    hyper::header::HeaderValue::from_static(if switched_read {
+                        "no-store"
+                    } else {
+                        "no-cache"
+                    }),
+                );
+            }
+            match document {
+                Some(authority) => {
+                    crate::openapi::respond(response, trace, &authority, https).await
+                }
+                None => Ok(trace.response(response)),
+            }
+        }
         Err(error) => {
-            trace.fail(502, "Upstream connection failed");
+            trace.proxy_fail("upstream_unreachable", "Upstream connection failed");
             Err(error)
         }
     }
@@ -339,19 +443,20 @@ async fn forward(
 async fn handle<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     socket: T,
     s: Shared,
-    port: u16,
-    control: bool,
+    admin_port: u16,
+    site_port: Option<u16>,
+    relay: Option<(String, String)>,
 ) {
     let handler = service_fn(move |req| {
         let state = s.clone();
+        let relay = relay.clone();
         async move {
-            let result = if control {
-                admin(req, state, port).await
-            } else {
-                proxy(req, state, port).await
+            let result = match site_port {
+                Some(port) => proxy(req, state, port, admin_port, relay).await,
+                None => admin(req, state, admin_port).await,
             };
             Ok::<_, Infallible>(result.unwrap_or_else(|e| {
-                if control {
+                if site_port.is_none() {
                     reply(
                         400,
                         "application/json",
@@ -398,8 +503,13 @@ pub async fn serve_ready(
 }
 
 pub(super) fn start(shared: &Shared, id: &str) -> Result<u16> {
+    start_receiver(shared, id, id)
+}
+
+fn start_receiver(shared: &Shared, owner: &str, id: &str) -> Result<u16> {
     let gate = {
         let mut st = shared.lock().unwrap();
+        st.check_receiver(owner, id)?;
         if let Some(port) = st.ready_port(id)? {
             return Ok(port);
         }
@@ -407,7 +517,16 @@ pub(super) fn start(shared: &Shared, id: &str) -> Result<u16> {
     };
     // Only cold starts queue. A build must not hold the state lock needed by active requests.
     let _guard = gate.lock().unwrap();
-    let (plan, engine, closing, scheme, port, ca) = {
+    shared.lock().unwrap().check_receiver(owner, id)?;
+    let port = start_locked(shared, id)?;
+    if id != owner {
+        shared.lock().unwrap().check_receiver(owner, id)?;
+    }
+    Ok(port)
+}
+
+fn start_locked(shared: &Shared, id: &str) -> Result<u16> {
+    let (plan, engine, closing, https, port, ca) = {
         let mut st = shared.lock().unwrap();
         if let Some(port) = st.ready_port(id)? {
             return Ok(port);
@@ -436,7 +555,7 @@ pub(super) fn start(shared: &Shared, id: &str) -> Result<u16> {
             plan,
             st.engine.current.clone(),
             st.closing.clone(),
-            if st.tls.is_some() { "https" } else { "http" },
+            st.tls.is_some(),
             st.port,
             st.tls.as_ref().map(|_| st.dir.join("ca.pem")),
         )
@@ -452,14 +571,42 @@ pub(super) fn start(shared: &Shared, id: &str) -> Result<u16> {
                 target = port;
                 continue;
             }
-            let url = format!("{scheme}://{}:{port}", p.domain);
+            let url = crate::site_address::origin(&p.domain, port, https);
+            let (env, gateway_ca) = {
+                let st = shared.lock().unwrap();
+                let ca = if p.local_https {
+                    ensure!(
+                        matches!(
+                            p.runtime.as_str(),
+                            "docker" | "docker-php" | "docker-php-mix"
+                        ) && p.port != 443
+                            && p.port != port,
+                        "Local HTTPS requires a Docker site without a conflicting HTTPS port"
+                    );
+                    Some(
+                        st.tls
+                            .as_ref()
+                            .context("Local HTTPS requires TLS")?
+                            .info()?
+                            .ca_der,
+                    )
+                } else {
+                    None
+                };
+                (st.connection_env(p)?, ca)
+            };
             let launch = crate::containers::Launch {
+                env,
+                gateway_ca,
                 engine: &engine,
                 closing: &closing,
                 url: &url,
                 ca: ca.as_deref(),
             };
             target = pending.start(p, &launch)?;
+            if p.local_https {
+                pending.route(p, &launch, shared)?;
+            }
             pending.wait_ready(p, &closing)?;
         }
         let mut st = shared.lock().unwrap();
@@ -505,9 +652,13 @@ pub(super) fn start(shared: &Shared, id: &str) -> Result<u16> {
 }
 
 fn stop(shared: &Shared, op: &str, input: serde_json::Value) -> Result<serde_json::Value> {
-    let id = input["id"].as_str().context("Missing project")?.to_owned();
     let gate = shared.lock().unwrap().launch_lock.clone();
     let _guard = gate.lock().unwrap();
+    stop_locked(shared, op, input)
+}
+
+fn stop_locked(shared: &Shared, op: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+    let id = input["id"].as_str().context("Missing project")?.to_owned();
     let mut pending = {
         let mut state = shared.lock().unwrap();
         let p = state.project(&id)?;
@@ -540,7 +691,62 @@ fn stop(shared: &Shared, op: &str, input: serde_json::Value) -> Result<serde_jso
     Ok(json!({}))
 }
 
+fn switch_worktree(shared: &Shared, input: &serde_json::Value) -> Result<serde_json::Value> {
+    let owner = input["id"].as_str().context("Missing original site")?;
+    let previous = input["previous"]
+        .as_str()
+        .context("Missing current receiver")?;
+    let target = match input.get("target") {
+        Some(serde_json::Value::Null) => owner,
+        Some(serde_json::Value::String(id)) if id != owner => id,
+        _ => anyhow::bail!("Select a worktree or restore the original site"),
+    };
+    let gate = shared.lock().unwrap().launch_lock.clone();
+    let _guard = gate.lock().unwrap();
+    let (running, already_started) = {
+        let mut st = shared.lock().unwrap();
+        (
+            st.check_switch(owner, previous, target)?,
+            st.manager.port(target).is_some(),
+        )
+    };
+    // Keep serving the old route while the replacement binds its port. An idle route stays idle.
+    if running {
+        start_locked(shared, target)?;
+    }
+    let switch = (|| -> Result<()> {
+        {
+            let mut st = shared.lock().unwrap();
+            let still_running = st.check_switch(owner, previous, target)?;
+            ensure!(
+                running == still_running,
+                "Previous receiver changed. Check the current selection."
+            );
+            ensure!(
+                !running || st.manager.port(target).is_some(),
+                "The new receiver stopped during startup"
+            );
+            st.save_route(owner, target)?;
+        }
+        if running {
+            if let Err(error) = stop_locked(shared, "stop", json!({"id":previous})) {
+                shared.lock().unwrap().save_route(owner, previous)?;
+                return Err(error);
+            }
+        }
+        Ok(())
+    })();
+    if switch.is_err() && running && !already_started {
+        stop_locked(shared, "stop", json!({"id":target}))?;
+    }
+    switch?;
+    Ok(json!({"id":owner, "receiver":target}))
+}
+
 fn dispatch(shared: &Shared, op: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+    if op == "worktree-route" {
+        return switch_worktree(shared, &input);
+    }
     if matches!(op, "stop" | "revoke") {
         return stop(shared, op, input);
     }
@@ -628,6 +834,26 @@ pub struct Desktop {
     changes: tokio::sync::watch::Sender<u64>,
 }
 impl Desktop {
+    /// Returns the public chain of the active HTTPS listener, or an error in HTTP mode.
+    pub fn certificate(&self) -> Result<crate::CertificateInfo> {
+        let state = self.shared.lock().unwrap();
+        state
+            .tls
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("HTTPS is disabled"))?
+            .info()
+    }
+
+    /// Replaces the certificate for future connections while preserving the CA and active sessions.
+    pub fn renew_certificate(&self) -> Result<crate::CertificateInfo> {
+        let state = self.shared.lock().unwrap();
+        let tls = state
+            .tls
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("HTTPS is disabled"))?;
+        tls.update(&state.projects)?;
+        tls.info()
+    }
     pub fn snapshot(&self) -> (serde_json::Value, crate::DisplayedRequests) {
         let mut state = self.shared.lock().unwrap();
         let (events, displayed) = state.traffic.displayed();
@@ -669,6 +895,131 @@ pub async fn serve_desktop(
     serve_inner(port, https, shutdown, None, Some(ready)).await
 }
 
+fn valid_local_sni(name: &str) -> bool {
+    name.len() <= 253
+        && name.ends_with(".localhost")
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+fn is_local_connection(peer: std::net::SocketAddr, local: std::net::SocketAddr) -> bool {
+    peer.ip().is_loopback() && local.ip().is_loopback()
+}
+
+async fn bind_with_fallback(
+    preferred: impl std::future::Future<Output = std::io::Result<TcpListener>>,
+    fallback: std::net::SocketAddr,
+) -> std::io::Result<TcpListener> {
+    match preferred.await {
+        Ok(listener) => Ok(listener),
+        Err(_) => TcpListener::bind(fallback).await,
+    }
+}
+
+async fn bind_sites(port: u16, https: bool) -> Result<TcpListener> {
+    let fallback = ([127, 0, 0, 1], port + 1).into();
+    if https && port == crate::DEFAULT_ADMIN_PORT {
+        Ok(bind_with_fallback(bind_preferred(), fallback).await?)
+    } else {
+        Ok(TcpListener::bind(fallback).await?)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn bind_preferred() -> std::io::Result<TcpListener> {
+    TcpListener::bind(("127.0.0.1", 443)).await
+}
+
+#[cfg(target_os = "macos")]
+async fn bind_preferred() -> std::io::Result<TcpListener> {
+    use std::os::fd::AsRawFd;
+
+    // On Darwin an unprivileged low port needs a wildcard bind. Restrict it to lo0 first.
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    let index = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
+    if index == 0
+        || unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_BOUND_IF,
+                (&raw const index).cast(),
+                std::mem::size_of_val(&index) as _,
+            )
+        } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    socket.set_reuseaddr(true)?;
+    socket.bind(([0, 0, 0, 0], 443).into())?;
+    socket.listen(128)
+}
+
+pub(crate) async fn serve_https(
+    socket: TcpStream,
+    acceptor: tokio_rustls::TlsAcceptor,
+    state: Shared,
+    admin_port: u16,
+    site_port: u16,
+    source: Option<String>,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let hello = tokio_rustls::LazyConfigAcceptor::new(
+        tokio_rustls::rustls::server::Acceptor::default(),
+        socket,
+    );
+    let Ok(Ok(hello)) = tokio::time::timeout_at(deadline, hello).await else {
+        return;
+    };
+    let name = hello
+        .client_hello()
+        .server_name()
+        .map(str::to_ascii_lowercase);
+    if let Some(id) = source.as_deref() {
+        let Some(domain) = name.as_deref().filter(|domain| valid_local_sni(domain)) else {
+            return;
+        };
+        let st = state.lock().unwrap();
+        // Some clients finish TLS before checking the hostname and send no HTTP request.
+        if !st
+            .projects
+            .iter()
+            .any(|p| p.worker_of.is_none() && p.domain == domain)
+        {
+            let host = crate::site_address::authority(domain, site_port, true);
+            st.traffic
+                .tls_failure(id, host.clone(), format!("unrouted:{host}"), site_port);
+            return;
+        }
+    }
+    let handshake = hello.into_stream(acceptor.config().clone());
+    if let Ok(Ok(stream)) = tokio::time::timeout_at(deadline, handshake).await {
+        handle(stream, state, admin_port, Some(site_port), source.zip(name)).await;
+    } else if let Some(name) = name.filter(|n| valid_local_sni(n)) {
+        let host = crate::site_address::authority(&name, site_port, true);
+        let st = state.lock().unwrap();
+        let target = st
+            .projects
+            .iter()
+            .find(|p| p.worker_of.is_none() && p.domain == name)
+            .map(|p| st.receiver(&p.id).to_owned())
+            .unwrap_or_else(|| format!("unrouted:{host}"));
+        st.traffic.tls_failure(
+            source.as_deref().unwrap_or("Client"),
+            host,
+            target,
+            site_port,
+        );
+    }
+}
+
 async fn serve_inner(
     port: u16,
     https: bool,
@@ -678,14 +1029,17 @@ async fn serve_inner(
 ) -> Result<()> {
     ensure!(port > 0 && port < u16::MAX, "Invalid port");
     let admin = TcpListener::bind(("127.0.0.1", port)).await?;
-    let sites = TcpListener::bind(("127.0.0.1", port + 1)).await?;
+    let sites = bind_sites(port, https).await?;
+    let site_port = sites.local_addr()?.port();
     let dir = crate::home()?;
     let tls = if https {
         Some(Certificates::open(&dir)?)
     } else {
         None
     };
-    let shared = Arc::new(Mutex::new(State::open(dir, port + 1, tls.clone())?));
+    let mut state = State::open(dir, site_port, tls.clone())?;
+    state.admin_port = port;
+    let shared = Arc::new(Mutex::new(state));
     let services = shared.lock().unwrap().services.clone();
     tokio::task::spawn_blocking(move || services.reopen());
     let (stop, stopped) = oneshot::channel();
@@ -706,21 +1060,16 @@ async fn serve_inner(
         tokio::select! {
             _ = &mut shutdown => break,
             socket = admin.accept() => {
-                tokio::spawn(handle(socket?.0,shared.clone(),port,true));
+                tokio::spawn(handle(socket?.0,shared.clone(),port,None,None));
             }
             socket = sites.accept() => {
-                let socket=socket?.0;
-                let state=shared.clone();
-                let acceptor=tls.as_ref().map(|t|t.acceptor());
-                tokio::spawn(async move {
-                    if let Some(a)=acceptor {
-                        if let Ok(stream)=a.accept(socket).await {
-                            handle(stream,state,port+1,false).await;
-                        }
-                    } else {
-                        handle(socket,state,port+1,false).await;
-                    }
-                });
+                let (socket, peer)=socket?;
+                if !socket.local_addr().is_ok_and(|local| is_local_connection(peer, local)) { continue; }
+                if let Some(tls) = &tls {
+                    tokio::spawn(serve_https(socket, tls.acceptor(), shared.clone(), port, site_port, None));
+                } else {
+                    tokio::spawn(handle(socket, shared.clone(), port, Some(site_port),None));
+                }
             }
             _ = timer.tick() => {
                 let state=shared.clone();
@@ -756,6 +1105,62 @@ async fn serve_inner(
 mod desktop_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn occupied_preferred_listener_uses_fallback() -> Result<()> {
+        let occupied = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let preferred = occupied.local_addr()?;
+        let listener =
+            bind_with_fallback(TcpListener::bind(preferred), ([127, 0, 0, 1], 0).into()).await?;
+        assert_ne!(listener.local_addr()?.port(), preferred.port());
+        assert!(listener.local_addr()?.ip().is_loopback());
+        Ok(())
+    }
+
+    #[test]
+    fn implicit_origin_ports_and_local_connections() {
+        assert_eq!(
+            effective_port(&"https://app.localhost/path".parse().unwrap()),
+            Some(443)
+        );
+        assert_eq!(
+            effective_port(&"http://app.localhost/path".parse().unwrap()),
+            Some(80)
+        );
+        assert_eq!(
+            effective_port(&"https://app.localhost:1234/path".parse().unwrap()),
+            Some(1234)
+        );
+        let local = "127.0.0.1:1234".parse().unwrap();
+        let remote = "192.0.2.1:1234".parse().unwrap();
+        assert!(is_local_connection(local, local));
+        assert!(!is_local_connection(remote, local));
+        assert!(!is_local_connection(local, remote));
+    }
+
+    #[test]
+    fn dashboard_and_documentation_share_the_bound_site_origin() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tls = Certificates::open(dir.path())?;
+        let mut state = State::open(dir.path().into(), 443, Some(tls))?;
+        state.projects.push(crate::Project {
+            id: "docs".into(),
+            domain: "docs.localhost".into(),
+            open_path: Some("/api/documentation".into()),
+            ..Default::default()
+        });
+        for (port, origin) in [
+            (443, "https://docs.localhost"),
+            (47832, "https://docs.localhost:47832"),
+            (49511, "https://docs.localhost:49511"),
+        ] {
+            state.port = port;
+            let site = &state.project_list(false)[0];
+            assert_eq!(site["url"], origin);
+            assert_eq!(site["open_url"], format!("{origin}/api/documentation"));
+        }
+        Ok(())
+    }
+
     #[test]
     fn snapshot_matches_state() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -764,6 +1169,8 @@ mod desktop_tests {
             changes: state.changes.clone(),
             shared: Arc::new(Mutex::new(state)),
         };
+        assert!(desktop.certificate().is_err());
+        assert!(desktop.renew_certificate().is_err());
         let (snapshot, displayed) = desktop.snapshot();
         assert_eq!(snapshot, desktop.request("state", json!({}))?);
         assert!(displayed.detail(1).is_none());
@@ -833,7 +1240,7 @@ mod desktop_tests {
         let port = listener.local_addr()?.port();
         let task = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            handle(socket, shared, port, true).await;
+            handle(socket, shared, port, None, None).await;
         });
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
         let body = r#"{"enabled":true}"#;

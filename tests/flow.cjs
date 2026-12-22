@@ -151,6 +151,22 @@ depends_on=${JSON.stringify([["api"], ["storage", "worker"], [], []][i])}
     await page.selectOption("#result", "errors");
     assert.equal(await page.locator("#events .row").count(), 1);
     await page.selectOption("#result", "all");
+    await send("missing", "/not-running");
+    const missing = page.locator("#events .row").filter({ hasText: "missing.localhost" });
+    await missing.first().waitFor();
+    assert.equal(await missing.count(), 1);
+    assert.ok(!((await missing.innerText()).includes("unrouted:")));
+    const missingNode = page.locator(".service.failed-target").filter({
+      hasText: "미등록 사이트",
+    });
+    await missingNode.waitFor();
+    assert.ok((await missingNode.locator(".failed-host").textContent()).includes("missing.localhost"));
+    await missing.click();
+    await page.waitForSelector(".inspector-table");
+    const detail = await page.innerText(".inspector-content");
+    assert.ok(detail.includes("등록된 사이트 없음") && detail.includes("missing.localhost"));
+    assert.ok(!detail.includes("hidden-value"));
+    await page.click(".inspector-close");
     await page.locator(".service").filter({ hasText: "FastAPI" }).click();
     assert.equal(await page.locator("#events .row").count(), 4);
     await page.click("#selection");

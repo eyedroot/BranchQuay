@@ -107,6 +107,8 @@ const traffic = (() => {
       unavailable: "Unavailable",
       partial: "Partial",
       observed: "Observed connection",
+      tlsFailure: "TLS failed",
+      unregistered: "Unregistered site",
     },
     ko: {
       tcp: "직접 TCP",
@@ -119,6 +121,8 @@ const traffic = (() => {
       unavailable: "사용 불가",
       partial: "일부 사용 가능",
       observed: "관측된 연결",
+      tlsFailure: "TLS 실패",
+      unregistered: "미등록 사이트",
     },
     ja: {
       tcp: "直接 TCP",
@@ -131,10 +135,14 @@ const traffic = (() => {
       unavailable: "利用不可",
       partial: "一部利用可能",
       observed: "観測された接続",
+      tlsFailure: "TLS失敗",
+      unregistered: "未登録のサイト",
     },
   };
   const x = (key) => extra[lang]?.[key] || extra.en[key] || key;
   const isTcp = (event) => event.kind === "tcp";
+  const isTls = (event) => event.kind === "tls";
+  const failed = (event) => isTls(event) || event.status >= 400;
   const isDatabase = (event) =>
     isTcp(event) &&
     /postgres|mysql|maria|redis|mongo|mssql|sql server|oracle|clickhouse|cassandra/i.test(
@@ -318,14 +326,12 @@ const traffic = (() => {
       edges.set(key, { g, stroke, label });
     }
     for (const [id, p] of points) {
-      const [x, y] = positions.get(id),
+      const [left, y] = positions.get(id),
         g = node("g", {
           class: "service",
-          transform: `translate(${x} ${y - 28})`,
+          transform: `translate(${left} ${y - 28})`,
         });
-      const title = name(id);
-      const kind = p.framework || "HTTP";
-      const tag = kind.length > 19 ? kind.slice(0, 18) + "…" : kind;
+      const title = id.startsWith("unrouted:") ? x("unregistered") : name(id);
       g.append(
         node("title", {}, title),
         node("rect", { width: 152, height: 56, rx: 12 }),
@@ -335,7 +341,8 @@ const traffic = (() => {
           { x: 28, y: 24 },
           title.length > 15 ? title.slice(0, 14) + "…" : title,
         ),
-        node("text", { x: 28, y: 41, class: "kind" }, tag),
+        node("text", { x: 28, y: 41, class: "kind" }),
+        node("text", { x: 76, y: 70, "text-anchor": "middle", class: "failed-host" }),
       );
       button(g, () => choose(id));
       svg.append(g);
@@ -362,6 +369,9 @@ const traffic = (() => {
           event.target_name || names.get(event.to) || event.to,
         );
       }
+    for (const event of state.events)
+      if (!isTcp(event) && event.to?.startsWith("unrouted:") && event.request_host)
+        names.set(event.to, event.request_host);
     names.set("Browser", tr(24));
     names.set("Client", tr(25));
     function add(from, to, event) {
@@ -383,7 +393,7 @@ const traffic = (() => {
     const active = new Set(state.events.flatMap((e) => [e.from, e.to]));
     for (const p of state.projects) {
       const deps = p.dependency_ids || [];
-      if (p.running || active.has(p.id) || deps.length) points.set(p.id, p);
+      if (p.running || p.starting || p.stopping || p.startup_error || active.has(p.id) || deps.length) points.set(p.id, p);
       for (const id of deps) {
         active.add(id);
         add(p.id, id);
@@ -415,6 +425,9 @@ const traffic = (() => {
           running: false,
         });
     }
+    for (const event of state.events)
+      if (!isTcp(event) && event.to?.startsWith("unrouted:") && event.request_host && !points.has(event.to))
+        points.set(event.to, { name: event.request_host, framework: x("unavailable"), running: false });
     for (const event of state.events) {
       if (!points.has(event.from) || !points.has(event.to)) continue;
       add(event.from, event.to, event);
@@ -430,14 +443,32 @@ const traffic = (() => {
       layoutKey = key;
       setup(points, pairs);
     }
-    for (const [id, g] of nodes)
-      g.classList.toggle("online", !!points.get(id)?.running);
+    const failedTargets = new Map();
+    for (const event of state.events)
+      if (failed(event) && event.request_host && !failedTargets.has(event.to))
+        failedTargets.set(event.to, event.request_host);
+    for (const [id, g] of nodes) {
+      const p = points.get(id);
+      const phase = p?.starting ? t("starting") : p?.stopping ? t("stopping") :
+        p?.startup_error ? t("startupError") : "";
+      g.classList.toggle("online", !!p?.running);
+      g.classList.toggle("pending", !!(p?.starting || p?.stopping));
+      g.classList.toggle("startup-failed", !!p?.startup_error);
+      const kind = p?.framework || "HTTP";
+      g.querySelector(".kind").textContent = phase || (kind.length > 19 ? kind.slice(0,18) + "…" : kind);
+      const host = failedTargets.get(id) || "";
+      g.classList.toggle("failed-target", !!host);
+      g.querySelector(".failed-host").textContent =
+        host.length > 26 ? host.slice(0, 10) + "…" + host.slice(-15) : host;
+      g.querySelector("title").textContent =
+        host && name(id) !== host ? name(id) + " · " + host : name(id);
+    }
     for (const [key, { g, stroke, label }] of edges) {
       const { last, count, from, to } = pairs.get(key);
       g.classList.toggle("observed", !!last);
-      g.classList.toggle("failure", last?.status >= 400);
+      g.classList.toggle("failure", !!last && failed(last));
       g.classList.toggle("direct", !!last && isTcp(last));
-      label.textContent = `${name(from)} → ${name(to)} · ${last ? (isTcp(last) ? `${x("observed")} · ${last.protocol || "TCP"} :${last.port}` : count) : tr(2)}`;
+      label.textContent = `${name(from)} → ${name(to)} · ${last ? (isTcp(last) ? `${x("observed")} · ${last.protocol || "TCP"} :${last.port}` : [count, last.request_host, last.proxy_error].filter(Boolean).join(" · ")) : tr(2)}`;
       if (last?.id && last.id !== g.lastId) {
         g.lastId = last.id;
         if (
@@ -472,11 +503,11 @@ const traffic = (() => {
           : f === "database"
             ? isDatabase(e)
             : f === "http"
-              ? !isTcp(e)
+              ? !isTcp(e) && !isTls(e)
               : f === "pending"
-                ? !isTcp(e) && !e.complete
+                ? !isTcp(e) && !isTls(e) && !e.complete
                 : f === "errors"
-                  ? e.status >= 400
+                  ? failed(e)
                   : String(e.status)[0] === f[0])
       )
         return false;
@@ -486,6 +517,8 @@ const traffic = (() => {
         e.status,
         e.protocol,
         e.port,
+        e.request_host,
+        e.proxy_error,
         name(e.to),
         name(e.from),
       ]
@@ -494,7 +527,12 @@ const traffic = (() => {
         .includes(q);
     });
     const filter = one("#selection");
-    filter.hidden = !selection.length;
+    one("#selected-route").hidden = !selection.length;
+    const p = selection.length === 1 && state.projects.find(p => p.id === selection[0]);
+    const open = one("#route-open");
+    open.hidden = !(p && (p.route_source_id || p.route_target_id || p.route_candidates?.length));
+    open.textContent = t("routeTitle");
+    open.onclick = () => openProject(p.id);
     filter.textContent = selection.map(name).join(" → ") + "  ×";
     for (const [id, g] of nodes)
       g.classList.toggle("chosen", selection.includes(id));
@@ -533,12 +571,12 @@ const traffic = (() => {
       const bytes = e.response_bytes || 0;
       const values = [
         e.at ? new Date(e.at).toTimeString().slice(0, 8) : "—",
-        isTcp(e) ? "TCP" : e.method || "HTTP",
-        isTcp(e) ? `${e.protocol || "TCP"} :${e.port}` : e.path || "/",
-        name(e.to),
-        isTcp(e) ? x("observed") : e.status || "…",
-        isTcp(e) ? "—" : e.complete ? e.duration_ms + " ms" : "…",
-        isTcp(e)
+        isTls(e) ? "TLS" : isTcp(e) ? "TCP" : e.method || "HTTP",
+        isTls(e) ? "—" : isTcp(e) ? `${e.protocol || "TCP"} :${e.port}` : e.path || "/",
+        e.request_host && failed(e) && name(e.to) !== e.request_host ? `${name(e.to)} · ${e.request_host}` : name(e.to),
+        isTls(e) ? x("tlsFailure") : isTcp(e) ? x("observed") : e.status || "…",
+        isTcp(e) || isTls(e) ? "—" : e.complete ? e.duration_ms + " ms" : "…",
+        isTcp(e) || isTls(e)
           ? "—"
           : bytes < 1024
             ? bytes + " B"
@@ -548,8 +586,12 @@ const traffic = (() => {
         const cell = row.children[j];
         if (cell.textContent !== String(v)) cell.textContent = v;
       });
-      row.title = name(e.from) + " → " + name(e.to) + "  " + (e.path || "");
-      row.classList.toggle("failed", e.status >= 400);
+      row.title = [
+        name(e.from) + " → " + name(e.to),
+        e.request_host !== name(e.to) && e.request_host,
+        e.path,
+      ].filter(Boolean).join(" · ");
+      row.classList.toggle("failed", failed(e));
       row.classList.toggle("direct", isTcp(e));
     });
     highlight();

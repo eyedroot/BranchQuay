@@ -18,6 +18,8 @@ hyper = {version="1",features=["http1","server","client"]}
 hyper-util = {version="0.1",features=["tokio"]}
 http-body-util = "0.1"
 rcgen = {version="0.14",features=["x509-parser"]}
+pem = "4"
 tokio-rustls = {version="0.26",default-features=false,features=["ring","tls12"]}
 tempfile = "3"
 time = "0.3"
+x509-parser = {version="0.18", features=["verify"]}

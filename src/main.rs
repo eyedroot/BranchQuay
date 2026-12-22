@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let mut port = 47831;
+    let mut port = branchquay::DEFAULT_ADMIN_PORT;
     if let Some(index) = args.iter().position(|arg| arg == "--port") {
         if index + 1 >= args.len() {
             bail!("--port requires a number");
