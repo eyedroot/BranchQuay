@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "branchquay"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "http-body-util",
@@ -114,10 +114,12 @@ dependencies = [
 
 [[package]]
 name = "branchquay-desktop"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
+ "base64",
  "branchquay",
  "rune",
+ "rune-update",
  "rustix",
  "serde",
  "serde_json",
@@ -818,6 +820,11 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa#3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa"
 
 [[package]]
+name = "rune-base64"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa#3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa"
+
+[[package]]
 name = "rune-brotli"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa#3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa"
@@ -997,6 +1004,11 @@ dependencies = [
  "rune-window",
  "web-sys",
 ]
+
+[[package]]
+name = "rune-http"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa#3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa"
 
 [[package]]
 name = "rune-image"
@@ -1197,6 +1209,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-sha"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa#3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa"
+
+[[package]]
 name = "rune-shape"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa#3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa"
@@ -1351,6 +1368,21 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa#3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "rune-update"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa#3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa"
+dependencies = [
+ "libc",
+ "rune-base64",
+ "rune-core",
+ "rune-http",
+ "rune-json",
+ "rune-objc",
+ "rune-sha",
+ "rune-win32",
 ]
 
 [[package]]

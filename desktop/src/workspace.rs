@@ -68,6 +68,28 @@ fn status(s: &State, p: Palette, w: f32) -> El {
     if w >= 820. && s.layout.font_size <= 16 {
         bar = bar.child(label(summary, 11., p.muted));
     }
+    if !s.updater.open
+        && matches!(
+            s.updater.phase,
+            crate::updates::Phase::Available
+                | crate::updates::Phase::Ready
+                | crate::updates::Phase::Downloading(_)
+        )
+    {
+        bar = bar.child(
+            button(
+                "update-badge",
+                format!(
+                    "{} {}",
+                    s.tr("Update", "업데이트", "アップデート"),
+                    s.updater.version
+                ),
+                p,
+                crate::updates::show,
+            )
+            .h(23.),
+        );
+    }
     let starting: Vec<_> = projects::sites(s)
         .iter()
         .filter(|site| !site["worker_of"].is_string() && site["starting"] == true)
@@ -599,6 +621,9 @@ pub fn view(s: &State, p: Palette, w: f32, h: f32, animate: bool) -> El {
         .child(grip);
     if !matches!(s.page, Page::Traffic | Page::Logs) {
         root = root.child(dialog(s, p, w, h));
+    }
+    if s.updater.open {
+        root = root.child(crate::update_view::dialog(s, p, w, h));
     }
     root
 }

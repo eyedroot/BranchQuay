@@ -11,6 +11,7 @@ mod language;
 mod layout;
 mod placement;
 mod projects;
+mod release;
 #[cfg(any(feature = "preview", test))]
 mod scenes;
 mod services;
@@ -18,6 +19,9 @@ mod settings;
 mod shortcuts;
 mod technology;
 mod traffic;
+mod update_resume;
+mod update_view;
+mod updates;
 mod usage;
 mod workspace;
 
@@ -61,6 +65,7 @@ struct State {
     usage: usage::Usage,
     settings: settings::Tab,
     certificates: certificates::Manager,
+    updater: updates::Updater,
     tools: Vec<(&'static str, bool)>,
     rebinding: Option<usize>,
     jump: jump::Jump,
@@ -567,6 +572,15 @@ fn allowed(address: &str) -> bool {
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let normalized = shortcuts::physical_command(ev, tx.physical_key());
     let ev = normalized.as_ref().unwrap_or(ev);
+    if s.updater.open {
+        match ev.key {
+            Key::Escape | Key::Command('w') => updates::later(s),
+            Key::Command('q') if s.updater.phase != updates::Phase::Installing => tx.quit(),
+            _ => return false,
+        }
+        tx.instant();
+        return true;
+    }
     if s.page == Page::Environment {
         if environment::on_key(s, ev, tx) {
             return true;
@@ -684,6 +698,19 @@ fn ensure_tool_paths() -> Result<(), String> {
 }
 
 fn run() -> Result<(), String> {
+    match std::env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(|s| s.to_str())
+    {
+        Some("--apply-update") => return release::apply(),
+        Some("--stage-warm") => return Ok(()),
+        Some("--version") => {
+            println!("{}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => {}
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("mcp")) {
         let args: Vec<_> = std::env::args_os().skip(2).collect();
         let port = match args.as_slice() {
@@ -700,7 +727,8 @@ fn run() -> Result<(), String> {
         return branchquay::client::mcp(port).map_err(|e| e.to_string());
     }
     ensure_tool_paths()?;
-    rune::set_app_id("io.github.eyedroot.branchquay");
+    rune::handoff::enter_if_not_yet();
+    rune::set_app_id(release::BUNDLE_ID);
     let app = App::new(AppSpec::<State> {
         min_size: Some((820., 590.)),
         on_key: Some(on_key),
@@ -719,6 +747,14 @@ fn run() -> Result<(), String> {
         scenes: scenes::SCENES,
         ..AppSpec::new("BranchQuay", (1280., 820.), State::default, view)
     })
+    .menu_item(
+        rune::MenuItem::new("Check for Updates…", |s: &mut State, tx: &mut Tx| {
+            updates::check(s);
+            tx.instant();
+        })
+        .id("updates-check")
+        .menu("Updates"),
+    )
     .on_placement(|s, window, _| {
         if let Some(frame) = placement::Frame::capture(window) {
             s.layout.window = Some(frame);
@@ -739,7 +775,9 @@ fn run() -> Result<(), String> {
         s.activity();
     })
     .on_close_request(|s, tx| {
-        if s.page == Page::Environment && s.env.defer_exit() {
+        if s.updater.phase == updates::Phase::Installing
+            || (s.page == Page::Environment && s.env.defer_exit())
+        {
             tx.instant();
             rune::CloseResponse::Defer
         } else {
@@ -748,8 +786,8 @@ fn run() -> Result<(), String> {
     })
     .on_quit_request_with_reason(|s, reason, tx| {
         if reason != rune::QuitReason::SessionEnd
-            && s.page == Page::Environment
-            && s.env.defer_exit()
+            && ((s.updater.phase == updates::Phase::Installing && !s.updater.handed_off)
+                || (s.page == Page::Environment && s.env.defer_exit()))
         {
             tx.instant();
             rune::QuitResponse::Defer
@@ -762,6 +800,7 @@ fn run() -> Result<(), String> {
             s.save_layout();
         }
         s.client = None;
+        s.updater = updates::Updater::default();
         // Rune skips the background cleanup hook when macOS ends the login session.
         if rune::session_ending() {
             drop(s.session.take());
@@ -792,8 +831,13 @@ fn run() -> Result<(), String> {
         app
     };
     let ready = app.handle();
+    let update_handle = app.handle();
     app.on_ready(move |_| {
-        ready.update_if(|s, _| {
+        let handle = update_handle.clone();
+        ready.update_if(move |s, _| {
+            if let Some(client) = s.client.as_ref() {
+                s.updater = updates::start(handle, client.engine.clone());
+            }
             s.awaiting_first_frame = false;
             s.sync_interest();
             false

@@ -1,12 +1,22 @@
 # BranchQuay
 
-BranchQuay is a local macOS development environment manager. It discovers apps and Git worktrees in folders you choose, runs trusted services on demand and gives each site a local address. This is a development preview.
+BranchQuay is a local macOS development environment manager. It discovers apps and Git worktrees in folders you choose, runs trusted services on demand and gives each site a local address.
 
 [Local HTTPS](#local-https) · [Supported frameworks and project types](#supported-frameworks-and-project-types) · [Custom commands](#project-file) · [Traffic and debugging](#traffic)
 
 ## Quick start
 
-Install Rust through rustup and the Xcode command line tools. The desktop project pins its Rust toolchain in `desktop/rust-toolchain.toml` and its [Rune](https://github.com/anomalyco/rune) revision in `desktop/Cargo.toml`. The first build downloads both. Install the runtimes and package dependencies your projects need separately. Docker and the Supabase CLI are optional.
+On Apple silicon with macOS 13 or later, download the DMG from [GitHub Releases](https://github.com/eyedroot/BranchQuay/releases/latest). Quit any running copy, drag BranchQuay to Applications and open it from there. Install the runtimes and dependencies your projects need separately. Docker and the Supabase CLI are optional.
+
+### Desktop updates
+
+Official builds from 0.2.0 onward check GitHub for a stable release shortly after launch and every six hours. To check manually, choose **Updates → Check for Updates…** or **Settings → Installation → Check for updates**. The app contacts GitHub without sending your project list or requiring a GitHub login.
+
+Choose **Later** to keep working and reopen the offer from the status bar. **Download and restart** verifies the release signature, archive checksum, bundle identity, Developer ID team and Apple notarization before replacing the app. Save your changes first. Running sites resume if their paths and trust still match. Start any manual workers separately. Earlier versions and locally built copies require a manual install of the official app.
+
+### Building from source
+
+Install Rust through rustup and the Xcode command line tools. The desktop project pins its Rust toolchain in `desktop/rust-toolchain.toml` and its [Rune](https://github.com/anomalyco/rune) revision in `desktop/Cargo.toml`. The first build downloads both.
 
 ```sh
 cargo build --locked
@@ -14,7 +24,9 @@ scripts/build-app.sh --debug
 open target/debug/BranchQuay.app
 ```
 
-Run `scripts/build-app.sh` for the locally signed release build in `target/release/BranchQuay.app`. Use `CARGO_BUILD_JOBS=2` to limit build concurrency on smaller machines.
+Run `scripts/build-app.sh` for the locally signed release build in `target/release/BranchQuay.app`. Use `CARGO_BUILD_JOBS=2` to limit build concurrency on smaller machines. Maintainers can follow the [macOS release procedure](scripts/RELEASE.md).
+
+### Setting up a project
 
 The desktop window renders with Rune and Metal. It sends commands directly to the Rust engine, which also serves the CLI, MCP client and optional browser dashboard. The visible workspace receives traffic while another app has focus. Minimizing, hiding or fully covering the window pauses graph updates. Log reads pause on focus loss. Routing and connection tracking continue. Quitting stops project runtimes managed by this process and their tracking helpers. Standalone service instances retain their own lifecycle.
 

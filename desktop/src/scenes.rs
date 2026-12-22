@@ -4,6 +4,13 @@ type Scene = (&'static str, fn(&mut State));
 pub const SCENES: &[Scene] = &[
     ("projects", projects),
     ("traffic", traffic),
+    ("update-available", |s| {
+        traffic(s);
+        s.updater.version = "1.1.0".into();
+        s.updater.notes = "This update improves project startup and traffic inspection.".into();
+        s.updater.phase = updates::Phase::Available;
+        updates::show(s);
+    }),
     ("developer", developer),
     ("destinations", destinations),
     ("failed-request", |s| {
@@ -314,6 +321,32 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(0.05);
     }
+    #[test]
+    fn release_dialog_can_be_deferred_and_reopened_in_the_smallest_window() {
+        let mut rt = mount("update-available", 820., 590.);
+        for key in ["update-title", "update-notes", "update-install"] {
+            assert!(rt.find(key).is_some());
+        }
+        click(&mut rt, "update-later");
+        assert!(rt.find("update-dialog").is_none());
+        click(&mut rt, "update-badge");
+        assert!(rt.find("update-install").is_some());
+        click(&mut rt, "update-later");
+        assert_eq!(rt.state.updater.phase, updates::Phase::Available);
+    }
+
+    #[test]
+    fn closing_manual_check_keeps_installation_settings_open() {
+        let mut rt = mount("settings", 1280., 820.);
+        click(&mut rt, "settings-status");
+        click(&mut rt, "update-check");
+        assert!(rt.find("update-dialog").is_some());
+        assert!(rt.find("update-install").is_none());
+        click(&mut rt, "update-later");
+        assert!(rt.find("update-dialog").is_none());
+        assert!(rt.find("update-check").is_some());
+    }
+
     #[test]
     fn environment_edits_scroll_inside_the_sheet() {
         let mut rt = mount("environment", 900., 620.);

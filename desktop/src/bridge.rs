@@ -39,6 +39,7 @@ impl Interest {
 }
 
 pub struct Client {
+    pub(crate) engine: Desktop,
     pub certificates: mpsc::Sender<crate::certificates::Request>,
     commands: mpsc::Sender<(&'static str, Value)>,
     view: watch::Sender<Interest>,
@@ -98,6 +99,8 @@ impl Session {
         engine.set_history_limit(row_count);
         let changes = engine.subscribe();
         let snapshot = engine.overview();
+        let update_engine = engine.clone();
+        crate::update_resume::start(engine.clone(), app.clone());
         let (commands, rx) = mpsc::channel(2);
         let (view, interest) = watch::channel(Interest::Paused);
         let (stop, stopped) = oneshot::channel();
@@ -119,6 +122,7 @@ impl Session {
         Ok((
             session,
             Client {
+                engine: update_engine,
                 commands,
                 view,
                 certificates,
