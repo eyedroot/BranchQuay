@@ -406,4 +406,4 @@ For the service manager, run `TEST_REDIS=1 TEST_SERVICE_TRAFFIC=1 python3 tests/
 
 ## Preview limitations
 
-The dashboard shows proxy requests and configured dependencies. It does not inspect unrelated container traffic. The local API assumes a trusted single-user machine. Log filtering is best effort. Long-running builds can block other actions. The desktop build has no automatic updater, Developer ID signature or notarization.
+The dashboard shows proxy requests and configured dependencies. It does not inspect unrelated container traffic. The local API assumes a trusted single-user machine. Log filtering is best effort. Long-running builds can block other actions.

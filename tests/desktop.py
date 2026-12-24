@@ -160,6 +160,7 @@ def exercise():
             url = site_address(project, PORT)
             site_port = url.port or 443
             context = ssl.create_default_context(cafile=str(config / "ca.pem"))
+            context.verify_flags |= ssl.VERIFY_X509_STRICT
             client = http.client.HTTPSConnection(
                 "localhost", site_port, timeout=10, context=context
             )

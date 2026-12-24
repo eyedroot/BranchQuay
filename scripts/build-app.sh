@@ -6,7 +6,7 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
 version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$root/desktop/Cargo.toml" | head -1)
 root_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$root/Cargo.toml" | head -1)
 [ -n "$version" ] && [ "$version" = "$root_version" ] || { echo "Package versions must match" >&2; exit 1; }
-build=6
+build=7
 cd "$root/desktop"
 profile=release
 if [ "${1:-}" = --debug ]; then profile=debug; fi

@@ -134,6 +134,7 @@ impl Certificates {
         let mut names = vec!["localhost".to_owned()];
         names.extend(projects.iter().map(|p| p.domain.clone()));
         let mut params = CertificateParams::new(names)?;
+        params.use_authority_key_identifier_extension = true;
         params
             .distinguished_name
             .push(DnType::CommonName, "BranchQuay");
